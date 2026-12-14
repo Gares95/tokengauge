@@ -1,5 +1,9 @@
 import * as assert from 'node:assert/strict';
-import type { SourceCandidate } from '../../../src/core/cockpit/SourcePriorityResolver';
+import {
+  FRESHNESS_LIMIT_MS,
+  type SourceCandidate,
+} from '../../../src/core/cockpit/SourcePriorityResolver';
+import { parseWriterTimestamp } from '../../../src/core/cockpit/writerTimestampFreshness';
 import { checkClaudeNativeSource } from '../../../src/core/sourceDoctor/checkClaudeNativeSource';
 import { IdHasher } from '../../../src/security/IdHasher';
 
@@ -117,10 +121,14 @@ suite('Native Source Doctor — Claude checks', () => {
     assert.match(stale.action ?? '', /statusLine writer/i);
   });
 
-  for (const [name, timestamp] of [
-    ['missing', undefined],
-    ['invalid', 'not-a-date'],
-    ['future', new Date(NOW.getTime() + 60_000).toISOString()],
+  for (const [name, timestamp, expectedCause] of [
+    ['missing', undefined, 'missing or invalid'],
+    ['invalid', 'not-a-date', 'missing or invalid'],
+    ['zone-less', '2026-09-03T12:00:00', 'missing or invalid'],
+    ['impossible date', '2026-02-30T12:00:00Z', 'missing or invalid'],
+    ['future', new Date(NOW.getTime() + 60_000).toISOString(), 'ahead of local clock'],
+    ['just beyond tolerance', new Date(NOW.getTime() + 5001).toISOString(), 'ahead of local clock'],
+    ['far future', '2099-01-01T00:00:00.000Z', 'ahead of local clock'],
   ] as const) {
     test(`Readable single-file snapshot with ${name} writer timestamp reports unknown freshness`, () => {
       const snapshot = { ...VALID_SNAPSHOT } as Record<string, unknown>;
@@ -138,11 +146,86 @@ suite('Native Source Doctor — Claude checks', () => {
 
       assert.ok(unknown);
       assert.equal(unknown.severity, 'warning');
+      assert.equal(
+        unknown.facts?.find((fact) => fact.name === 'writer timestamp')?.value,
+        expectedCause,
+      );
       const serialized = JSON.stringify(unknown);
       assert.equal(serialized.includes(String(timestamp)), false);
+      const epochMs = parseWriterTimestamp(timestamp);
+      if (epochMs !== undefined) {
+        assert.equal(serialized.includes(String(epochMs)), false);
+      }
       assert.equal(serialized.includes('/configured/source'), false);
     });
   }
+
+  test('A writer timestamp at most 5 s ahead reads fresh, like the cockpit', () => {
+    const timestamp = new Date(NOW.getTime() + 5000).toISOString();
+    const report = checkClaudeNativeSource(
+      baseInput({ readFile: () => JSON.stringify({ ...VALID_SNAPSHOT, timestamp }) }),
+    );
+    const loaded = report.findings.find(
+      (finding) => finding.ruleId === 'doctor_claude_snapshot_loaded',
+    );
+
+    assert.ok(loaded);
+    assert.equal(loaded.facts?.find((fact) => fact.name === 'snapshot freshness')?.value, 'fresh');
+    assert.equal(
+      loaded.facts?.some((fact) => fact.name === 'writer timestamp'),
+      false,
+    );
+  });
+
+  test('The freshness limit boundary matches the cockpit', () => {
+    const atLimit = new Date(NOW.getTime() - FRESHNESS_LIMIT_MS).toISOString();
+    const pastLimit = new Date(NOW.getTime() - FRESHNESS_LIMIT_MS - 1).toISOString();
+    const loadedReport = checkClaudeNativeSource(
+      baseInput({
+        readFile: () => JSON.stringify({ ...VALID_SNAPSHOT, timestamp: atLimit }),
+      }),
+    );
+    const staleReport = checkClaudeNativeSource(
+      baseInput({
+        readFile: () => JSON.stringify({ ...VALID_SNAPSHOT, timestamp: pastLimit }),
+      }),
+    );
+    const loaded = loadedReport.findings.find(
+      (finding) => finding.ruleId === 'doctor_claude_snapshot_loaded',
+    );
+    const stale = staleReport.findings.find(
+      (finding) => finding.ruleId === 'doctor_claude_snapshot_stale',
+    );
+
+    assert.equal(FRESHNESS_LIMIT_MS, 5 * 60 * 1000);
+    assert.ok(loaded);
+    assert.ok(stale);
+    for (const finding of [loaded, stale]) {
+      assert.equal(
+        finding.facts?.some((fact) => fact.name === 'writer timestamp'),
+        false,
+      );
+    }
+  });
+
+  test('Empty, overlong or non-string timestamps are rejected snapshots, not unknown freshness', () => {
+    for (const timestamp of ['', 'x'.repeat(65), 1781179200000]) {
+      const report = checkClaudeNativeSource(
+        baseInput({ readFile: () => JSON.stringify({ ...VALID_SNAPSHOT, timestamp }) }),
+      );
+      const rejected = report.findings.find(
+        (finding) => finding.ruleId === 'doctor_claude_snapshot_parse_failed',
+      );
+
+      assert.ok(rejected, `timestamp ${JSON.stringify(timestamp)}`);
+      assert.equal(rejected.severity, 'blocked');
+      assert.equal(ruleIds(report).includes('doctor_claude_snapshot_freshness_unknown'), false);
+      assert.equal(
+        rejected.facts?.some((fact) => fact.name === 'writer timestamp'),
+        false,
+      );
+    }
+  });
 
   test('Snapshot without rate-limit windows remains incomplete, not zero or unlimited', () => {
     const report = checkClaudeNativeSource(
