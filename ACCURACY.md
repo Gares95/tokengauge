@@ -108,6 +108,7 @@ coerced to a guessed rate.
   logs; the native percentages and cost it shows come from the agent's own
   status surfaces and are labeled `proxy_reported`, never `exact`.
 - `unknown`/unavailable states are expected whenever native data is missing or stale. That visibility is the point, not a defect. v1 never emits the `partial` label.
+- Claude freshness is measured from the writer timestamp, which records when the statusLine writer wrote the snapshot rather than when the provider limits last changed; because the writer runs only when Claude Code updates its status line, an idle Claude Code session reads stale after about 5 minutes.
 
 ## Native limitations and known mismatches
 

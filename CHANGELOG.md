@@ -6,6 +6,12 @@ to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 
 ## [Unreleased]
 
+### Fixed
+
+- Claude limit values now age from the statusLine writer's own timestamp instead of from the moment TokenGauge re-read the snapshot, so an idle Claude Code session reads stale after about 5 minutes instead of looking live indefinitely; sending Claude Code a message refreshes it. A writer timestamp that is missing, invalid, or more than 5 seconds ahead of VS Code's clock now shows the last-known value with unknown freshness, a merged multi-session value is never fresher than its oldest sample, a newer snapshot reporting a lower value in the same usage window no longer refreshes the freshness of a higher value TokenGauge keeps, the status bar marks stale values `(last known)` like the card, and the Source Doctor applies the same freshness rule and reports which timestamp problem it found.
+- A weekly-only Codex account now keeps its last-known weekly value as a degraded meter after a failed probe, instead of falling back to an unavailable card and dropping the value from the status bar.
+- A refresh still in flight when a settings change rebuilt the cockpit no longer overwrites the rebuilt cockpit or the status bar with results from the old configuration.
+
 ### Security
 
 - Updated the bundled `zod` dependency from 4.4.3 to 4.6.7 to resolve GHSA-mrhx-c7xc-m3w5, a high-severity advisory in which validating a large array against an array schema without a length constraint can exhaust memory, because zod keeps every validation issue for each failing element. TokenGauge validates no untrusted input with an array schema, so the vulnerable path is not reachable in this extension.

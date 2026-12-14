@@ -269,6 +269,32 @@ forbidPhrases(
   'stale-statusline-freshness-guidance',
 );
 
+// README and ACCURACY must explain idle staleness and unknown writer freshness
+// consistently with ADR-005 §Freshness.
+requirePhrases(
+  'README.md',
+  [
+    'an idle Claude Code session reads stale after about 5 minutes',
+    'send Claude Code a message',
+    'more than 5 seconds ahead of VS Code',
+    'last-known value with unknown freshness',
+    'the Source Doctor reports which',
+    'a limitation of judging freshness by clock time, not a sign of a new write',
+    'the strict snapshot schema rejects it',
+    "does not refresh that value's freshness",
+  ],
+  'missing-idle-staleness-guidance',
+);
+
+requirePhrases(
+  'ACCURACY.md',
+  [
+    'measured from the writer timestamp',
+    'an idle Claude Code session reads stale after about 5 minutes',
+  ],
+  'missing-idle-staleness-guidance',
+);
+
 {
   // The writer body lives in docs/claude-statusline-writer.md, not the README:
   // the README is the packaged Marketplace listing and the body is ~260 lines of

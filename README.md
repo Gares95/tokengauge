@@ -750,6 +750,29 @@ while its file was rewritten within about 90 seconds, and the single-file
 multiple-writers warning clears within the same window once the competing
 session stops writing.
 
+**Idle Claude sessions.** Claude Code runs the statusLine writer when it updates
+its status line, which includes every assistant response, and TokenGauge
+measures Claude freshness from the writer timestamp, so re-reading an unchanged
+snapshot never makes it fresh again. An idle Claude Code session reads stale
+after about 5 minutes. That is expected, not an error: send Claude Code a
+message and the next sample is fresh. A snapshot whose writer timestamp is
+missing, is not a valid date and time with a time zone, or is more than 5
+seconds ahead of VS Code's clock is still read: it shows the last-known value
+with unknown freshness, and the Source Doctor reports which. If the writer's
+clock runs ahead of VS Code's, an unchanged sample that first showed unknown
+freshness can read fresh for up to about 5 minutes once VS Code's clock reaches
+its timestamp. That is a limitation of judging freshness by clock time, not a
+sign of a new write; correcting the clock resolves it. A snapshot that is
+malformed as a whole, including one whose `timestamp` field is empty, longer
+than 64 characters or not text, is different: the strict snapshot schema rejects
+it, TokenGauge reads nothing from it and keeps only a value it already had as
+last known, and the Source Doctor reports the snapshot as rejected.
+
+When TokenGauge keeps an earlier, higher Claude usage value, a newer snapshot
+reporting a lower value in the same usage window does not refresh that value's
+freshness. The card can therefore show last-known data even while Claude Code
+keeps writing snapshots.
+
 ## Sources
 
 TokenGauge is **native-only**. It reads only the native agent status surfaces below.
@@ -863,6 +886,15 @@ returns nothing, and the Claude and Codex checks worth running first.
 Run **TokenGauge: Run Source Doctor** first when a card is unavailable, stale,
 blocked, or incomplete. It gives a local, sanitized setup-health report without
 requiring logs or credentials.
+
+A Claude card that reads `Last known` after Claude Code has been idle for about
+5 minutes is expected. If it still reads `Last known` right after a new message,
+there are two usual causes. The writer timestamp may be missing or invalid, or
+the writer's clock may be ahead of VS Code's; the Source Doctor reports which.
+If the Source Doctor finds no timestamp problem, TokenGauge is keeping an
+earlier, higher usage value whose supporting snapshot has aged, as described
+under Status bar, badges, and timing; it reads fresh again once a snapshot
+reports that value or higher, or the usage window resets.
 
 See **[Troubleshooting](docs/troubleshooting.md)**.
 
