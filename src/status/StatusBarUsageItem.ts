@@ -74,10 +74,16 @@ function codexAbsenceHint(reason: CockpitFieldReason | undefined): string {
   return 'Codex n/a';
 }
 
-// A value is "retained" when the card kept a last-known number instead of a live
-// one. The bar must mark it rather than presenting it as current.
+// A value is "retained" when the card shows a last-known number instead of a live
+// one: degraded, or stale (including unknown freshness). The bar must mark it
+// rather than presenting it as current.
 function isRetainedValue(card: GaugeCardViewModel, gaugeState: CardFreshness): boolean {
-  return gaugeState === 'degraded' || card.freshness === 'degraded';
+  return (
+    gaugeState === 'degraded' ||
+    gaugeState === 'stale' ||
+    card.freshness === 'degraded' ||
+    card.freshness === 'stale'
+  );
 }
 
 function codexHint(cards: readonly GaugeCardViewModel[]): string | undefined {
@@ -100,8 +106,8 @@ function codexHint(cards: readonly GaugeCardViewModel[]): string | undefined {
 
 // Map a native card to glanceable status-bar text. A fresh card shows its
 // primary limit window (5h, or the promoted weekly window when the short window
-// is absent); a degraded card keeps the value and flags `(last known)`; an
-// unavailable card shows a `—` — never "no usage yet".
+// is absent); a degraded or stale card keeps the value and flags `(last known)`;
+// an unavailable card shows a `—` — never "no usage yet".
 export function formatCockpitStatusBarText(cards: readonly GaugeCardViewModel[]): string {
   const card = claudeCard(cards);
   if (card === undefined) {
