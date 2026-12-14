@@ -16,6 +16,10 @@ import * as path from 'node:path';
 import { ClaudeStatuslineSnapshotSchema } from '../../../src/bridge/ClaudeStatuslineSnapshotSchema';
 import { readSnapshotDirectoryCandidate } from '../../../src/core/cockpit/readSnapshotDirectory';
 import { readStatuslineSnapshotCandidate } from '../../../src/core/cockpit/readStatuslineSnapshot';
+import {
+  classifyWriterFreshness,
+  parseWriterTimestamp,
+} from '../../../src/core/cockpit/writerTimestampFreshness';
 import { IdHasher } from '../../../src/security/IdHasher';
 import { findRepoRoot } from '../../_helpers/repoRoot';
 
@@ -303,6 +307,29 @@ suite('Claude statusLine canonical writer', () => {
         hash16('TG_RAW_WORKSPACE_PROJECT_SHOULD_NOT_APPEAR'),
       );
       assert.equal(reader.candidate?.sessionHash, hash16('TG_RAW_SESSION_SHOULD_NOT_APPEAR'));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('the canonical writer timestamp is strict RFC 3339 and reads fresh', () => {
+    const dir = tempDir();
+    try {
+      const output = path.join(dir, 'statusline-snapshot.json');
+      const before = Date.now();
+      const result = runWriter(['--file', output]);
+      const after = Date.now();
+
+      assert.equal(result.status, 0, result.stderr);
+      const snapshot = readSnapshot(output);
+      const timestamp = snapshot.timestamp;
+      assert.equal(typeof timestamp, 'string');
+      const parsed = parseWriterTimestamp(timestamp);
+      assert.notEqual(parsed, undefined, 'the writer timestamp must parse strictly');
+      const capturedAtMs = parsed as number;
+      assert.ok(before <= capturedAtMs && capturedAtMs <= after, 'captured during the run');
+      assert.equal(new Date(capturedAtMs).toISOString(), timestamp);
+      assert.equal(classifyWriterFreshness(capturedAtMs, after), 'fresh');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
