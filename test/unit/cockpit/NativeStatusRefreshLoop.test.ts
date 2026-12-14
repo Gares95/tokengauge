@@ -23,6 +23,7 @@ import {
   buildGaugeCardViewModels,
   type GaugeCardViewModel,
 } from '../../../src/cockpit/GaugeCardViewModel';
+import { gatherNativeCockpitCandidates } from '../../../src/cockpit/gatherNativeCockpitCandidates';
 import {
   type CockpitWatcherLike,
   createNativeStatusRefreshLoop,
@@ -31,6 +32,11 @@ import {
 } from '../../../src/cockpit/NativeStatusRefreshLoop';
 import type { CockpitFieldReason } from '../../../src/core/cockpit/CockpitState';
 import type { SourceCandidate } from '../../../src/core/cockpit/SourcePriorityResolver';
+import {
+  classifyWriterFreshness,
+  parseWriterTimestamp,
+} from '../../../src/core/cockpit/writerTimestampFreshness';
+import { IdHasher } from '../../../src/security/IdHasher';
 
 const EXACT_PATH = '/home/u/.claude/tokengauge-status.json';
 
@@ -1916,5 +1922,426 @@ suite('NativeStatusRefreshLoop — no post after dispose', () => {
     await settle();
     assert.equal(probeCalls, 0, 'no Codex spawn after dispose');
     assert.equal(posts.length, 0, 'no post after dispose');
+  });
+});
+
+// The idle-staleness, lagging-writer, unknown-freshness, clock-skew, rebuild and
+// reload guarantees hold only if they hold through the actual poll loop, the
+// stability gate and the stabilization pass, so these tests drive the real
+// pipeline over an in-memory snapshot file and an injected clock.
+suite('NativeStatusRefreshLoop — writer-anchored freshness through the real pipeline', () => {
+  const T0 = Date.parse('2026-06-11T12:00:00.000Z');
+  const SECOND = 1000;
+  const MINUTE = 60 * SECOND;
+  const POLL_MS = 15 * SECOND;
+  const SKEWED_TS = T0 + 10 * MINUTE;
+  const RESETS_AT = new Date(T0 + 5 * 60 * MINUTE).toISOString();
+  const S1 = '1111111111111111';
+  const S2 = '2222222222222222';
+
+  type FreshnessClass = 'fresh' | 'stale' | 'unknown';
+
+  function snapshotBody(over: {
+    timestampMs?: number;
+    usedPct: number;
+    sessionIdHash?: string;
+  }): string {
+    return JSON.stringify({
+      ...(over.timestampMs !== undefined
+        ? { timestamp: new Date(over.timestampMs).toISOString() }
+        : {}),
+      model: { id: 'claude-opus-4' },
+      ...(over.sessionIdHash !== undefined ? { session_id_hash: over.sessionIdHash } : {}),
+      rate_limits: { five_hour: { used_percentage: over.usedPct, resets_at_iso: RESETS_AT } },
+    });
+  }
+
+  function realPipeline(
+    clock: ReturnType<typeof fakeClock>,
+    file: { body: string },
+    posts: GaugeCardViewModel[][] = [],
+  ) {
+    const timers = fakeTimers();
+    const hasher = new IdHasher('test-salt-0123456789');
+    const gate = createClaudeSnapshotStabilityGate({ now: clock.now });
+    const pass = createCockpitStabilizationPass({ now: clock.now });
+    const emitted: (SourceCandidate | undefined)[] = [];
+    const loop = createNativeStatusRefreshLoop(
+      baseOptions({
+        snapshotPaths: [EXACT_PATH],
+        configuredAgents: ['claude-code'],
+        now: clock.now,
+        setIntervalFn: timers.setIntervalFn,
+        clearIntervalFn: timers.clearIntervalFn,
+        statFile: async () => ({ isDirectory: () => false }),
+        watcherFactory: (): CockpitWatcherLike => new FakeWatcher(),
+        gatherCandidates: async (): Promise<readonly SourceCandidate[]> => {
+          const out = gate.step(
+            gatherNativeCockpitCandidates({
+              statuslineSnapshotPath: EXACT_PATH,
+              statsCachePath: '/home/u/.claude/stats-cache.json',
+              hasher,
+              now: clock.now,
+              readFile: (path: string): string => {
+                if (path === EXACT_PATH) return file.body;
+                throw new Error('ENOENT');
+              },
+              readStatsCache: () => [],
+              codexProbeEnabled: false,
+              codexVisible: false,
+            }),
+          );
+          emitted.push(
+            out.find(
+              (c) => c.scope.agent === 'claude-code' && c.sourceTier === 'statusline_snapshot',
+            ),
+          );
+          return out;
+        },
+        transformCandidates: (merged: readonly SourceCandidate[]) => pass.step(merged),
+        buildViewModels: buildGaugeCardViewModels,
+        post: (vms: GaugeCardViewModel[]): void => {
+          posts.push(vms);
+        },
+      }),
+    );
+
+    function card(): GaugeCardViewModel {
+      const claude = posts.at(-1)?.find((c) => c.agent === 'claude-code');
+      assert.ok(claude, 'expected a posted Claude card');
+      return claude;
+    }
+
+    function emittedAnchor(): number | undefined {
+      const latest = emitted.at(-1);
+      assert.ok(latest, 'expected an emitted Claude snapshot candidate');
+      return latest.producedAtMs;
+    }
+
+    return {
+      loop,
+      posts,
+      emitted,
+      card,
+      emittedAnchor,
+      classify(): FreshnessClass {
+        const state = card().session.state;
+        if (emittedAnchor() === undefined) {
+          assert.equal(state, 'stale', 'unknown freshness is shown as last-known');
+          return 'unknown';
+        }
+        assert.ok(state === 'fresh' || state === 'stale', `unexpected state ${state}`);
+        return state;
+      },
+      async tick(): Promise<void> {
+        const before = posts.length;
+        clock.advance(POLL_MS);
+        timers.tick();
+        await settle();
+        assert.equal(posts.length, before + 1, 'every poll tick posts');
+      },
+      async tickAt(ms: number): Promise<void> {
+        const before = posts.length;
+        clock.set(ms);
+        timers.tick();
+        await settle();
+        assert.equal(posts.length, before + 1, 'every poll tick posts');
+      },
+      async readAt(ms: number): Promise<void> {
+        clock.set(ms);
+        await loop.refresh('poll');
+        await settle();
+      },
+    };
+  }
+
+  test('An idle unchanged snapshot ages from its writer time and a confirming rewrite is fresh', async () => {
+    const clock = fakeClock(T0);
+    const file = { body: snapshotBody({ timestampMs: T0, usedPct: 42 }) };
+    const p = realPipeline(clock, file);
+    await settle();
+    assert.equal(p.card().session.state, 'fresh');
+
+    while (clock.now().getTime() < T0 + 4 * MINUTE + 45 * SECOND) {
+      await p.tick();
+      assert.equal(p.card().session.state, 'fresh', clock.now().toISOString());
+    }
+    await p.readAt(T0 + 4 * MINUTE + 59 * SECOND);
+    assert.equal(p.card().session.state, 'fresh', 'T0 + 4:59');
+    await p.tickAt(T0 + 5 * MINUTE);
+    assert.equal(p.card().session.state, 'fresh', 'T0 + 5:00');
+    await p.readAt(T0 + 5 * MINUTE + SECOND);
+    assert.equal(p.card().session.state, 'stale', 'T0 + 5:01');
+    await p.tickAt(T0 + 5 * MINUTE + 15 * SECOND);
+    assert.equal(p.card().session.state, 'stale', 'T0 + 5:15');
+    assert.equal(p.card().session.usedPct, 42);
+    for (const [i, candidate] of p.emitted.entries()) {
+      assert.equal(candidate?.producedAtMs, T0, `re-read ${i} keeps the writer time`);
+    }
+
+    const rewriteAt = T0 + 5 * MINUTE + 20 * SECOND;
+    file.body = snapshotBody({ timestampMs: rewriteAt, usedPct: 42 });
+    await p.tick();
+    assert.equal(p.card().session.state, 'fresh');
+    assert.equal(p.emittedAnchor(), rewriteAt);
+    p.loop.dispose();
+  });
+
+  test('A lagging lower writer never keeps a held value fresh', async () => {
+    const clock = fakeClock(T0);
+    const file = { body: snapshotBody({ timestampMs: T0, usedPct: 68, sessionIdHash: S1 }) };
+    const p = realPipeline(clock, file);
+    await settle();
+    assert.equal(p.card().session.state, 'fresh');
+
+    while (clock.now().getTime() < T0 + 10 * MINUTE) {
+      const writeAt = clock.now().getTime() + POLL_MS;
+      file.body = snapshotBody({ timestampMs: writeAt, usedPct: 65, sessionIdHash: S2 });
+      await p.tick();
+      const elapsed = clock.now().getTime() - T0;
+      const card = p.card();
+      assert.equal(card.session.usedPct, 68, `+${elapsed / SECOND}s`);
+      assert.notEqual(card.session.state, 'degraded', `+${elapsed / SECOND}s`);
+      assert.notEqual(card.freshness, 'degraded', `+${elapsed / SECOND}s`);
+      assert.equal(p.emittedAnchor(), T0, `+${elapsed / SECOND}s`);
+      const expected = elapsed <= 5 * MINUTE ? 'fresh' : 'stale';
+      assert.equal(card.session.state, expected, `+${elapsed / SECOND}s`);
+    }
+    assert.equal(clock.now().getTime(), T0 + 10 * MINUTE);
+    p.loop.dispose();
+  });
+
+  test('A snapshot without a timestamp stays unknown under repeated polling', async () => {
+    const clock = fakeClock(T0);
+    const p = realPipeline(clock, { body: snapshotBody({ usedPct: 42 }) });
+    await settle();
+    assert.equal(p.classify(), 'unknown');
+    for (let i = 0; i < 40; i += 1) {
+      await p.tick();
+      assert.equal(p.classify(), 'unknown', `tick ${i}`);
+      assert.equal(p.card().session.state, 'stale', `tick ${i}`);
+    }
+    p.loop.dispose();
+  });
+
+  test('A writer clock ahead reads unknown, then fresh, then stale under natural time progression', async () => {
+    const clock = fakeClock(T0);
+    const p = realPipeline(clock, { body: snapshotBody({ timestampMs: SKEWED_TS, usedPct: 42 }) });
+    await settle();
+    assert.equal(p.classify(), 'unknown');
+    let sawFresh = false;
+    let sawStale = false;
+    while (clock.now().getTime() < SKEWED_TS + 6 * MINUTE) {
+      await p.tick();
+      const nowMs = clock.now().getTime();
+      const label = new Date(nowMs).toISOString();
+      if (nowMs < SKEWED_TS - 5 * SECOND) {
+        assert.equal(p.classify(), 'unknown', label);
+      } else if (nowMs <= SKEWED_TS + 5 * MINUTE) {
+        assert.equal(p.classify(), 'fresh', label);
+        assert.equal(p.emittedAnchor(), SKEWED_TS, label);
+        sawFresh = true;
+      } else {
+        assert.equal(p.classify(), 'stale', label);
+        assert.equal(p.emittedAnchor(), SKEWED_TS, label);
+        sawStale = true;
+      }
+    }
+    assert.ok(sawFresh && sawStale, 'the run crossed every class');
+    p.loop.dispose();
+  });
+
+  test('A writer clock ahead crosses the tolerance and the limit at the exact instants', async () => {
+    const clock = fakeClock(T0);
+    const p = realPipeline(clock, { body: snapshotBody({ timestampMs: SKEWED_TS, usedPct: 42 }) });
+    await settle();
+    const expectations: Array<[number, FreshnessClass]> = [
+      [SKEWED_TS - 5001, 'unknown'],
+      [SKEWED_TS - 5000, 'fresh'],
+      [SKEWED_TS, 'fresh'],
+      [SKEWED_TS + 5 * MINUTE, 'fresh'],
+      [SKEWED_TS + 5 * MINUTE + 1, 'stale'],
+    ];
+    for (const [instant, expected] of expectations) {
+      await p.readAt(instant);
+      assert.equal(p.classify(), expected, `ts ${instant - SKEWED_TS} ms`);
+    }
+    p.loop.dispose();
+  });
+
+  test('Repeated reads at one instant always give the same class and anchor', async () => {
+    const cases: Array<{ timestampMs: number; instant: number }> = [
+      { timestampMs: SKEWED_TS, instant: SKEWED_TS - 5001 },
+      { timestampMs: SKEWED_TS, instant: SKEWED_TS },
+      { timestampMs: T0, instant: T0 + 6 * MINUTE },
+    ];
+    for (const { timestampMs, instant } of cases) {
+      const clock = fakeClock(instant);
+      const p = realPipeline(clock, { body: snapshotBody({ timestampMs, usedPct: 42 }) });
+      await settle();
+      const firstClass = p.classify();
+      const firstAnchor = p.emittedAnchor();
+      for (let i = 0; i < 10; i += 1) {
+        await p.loop.refresh('poll');
+        await settle();
+        assert.equal(p.classify(), firstClass, `read ${i} at ${instant}`);
+        assert.equal(p.emittedAnchor(), firstAnchor, `read ${i} at ${instant}`);
+      }
+      p.loop.dispose();
+    }
+  });
+
+  test('Reader clock corrections on a current sample follow the stateless rule', async () => {
+    const clock = fakeClock(T0);
+    const p = realPipeline(clock, { body: snapshotBody({ timestampMs: T0, usedPct: 42 }) });
+    await settle();
+    assert.equal(p.classify(), 'fresh');
+    await p.readAt(T0 - 6 * SECOND);
+    assert.equal(p.classify(), 'unknown', 'corrected back 6 s');
+    await p.readAt(T0 - 5 * SECOND);
+    assert.equal(p.classify(), 'fresh', 'corrected back 5 s');
+    await p.readAt(T0 + 60 * MINUTE);
+    assert.equal(p.classify(), 'stale', 'corrected forward 1 h');
+    assert.equal(p.emittedAnchor(), T0);
+    p.loop.dispose();
+  });
+
+  test('Reader clock corrections on a skewed sample never make it fresh without a new write', async () => {
+    const clock = fakeClock(T0);
+    const p = realPipeline(clock, { body: snapshotBody({ timestampMs: SKEWED_TS, usedPct: 42 }) });
+    await settle();
+    assert.equal(p.classify(), 'unknown');
+
+    await p.readAt(T0 + 10 * MINUTE);
+    assert.equal(p.classify(), 'fresh', 'corrected forward 10 min');
+    assert.equal(p.emittedAnchor(), SKEWED_TS);
+    await p.readAt(SKEWED_TS + 5 * MINUTE + 15 * SECOND);
+    assert.equal(p.classify(), 'stale', 'after ts + 5 min');
+
+    await p.readAt(SKEWED_TS + 5 * MINUTE + 15 * SECOND - 10 * MINUTE);
+    assert.equal(p.classify(), 'unknown', 'corrected back 10 min');
+    for (let i = 0; i < 4; i += 1) {
+      await p.tick();
+      assert.equal(p.classify(), 'unknown', `tick ${i} after the backward correction`);
+    }
+    p.loop.dispose();
+  });
+
+  test('Rebuilding the loop never posts a fresher class than before', async () => {
+    const cases: Array<{
+      name: string;
+      body: string;
+      rebuildAt: number;
+      expected: FreshnessClass;
+    }> = [
+      {
+        name: 'sample written at T0',
+        body: snapshotBody({ timestampMs: T0, usedPct: 42 }),
+        rebuildAt: T0 + 6 * MINUTE,
+        expected: 'stale',
+      },
+      {
+        name: 'no timestamp',
+        body: snapshotBody({ usedPct: 42 }),
+        rebuildAt: T0 + 6 * MINUTE,
+        expected: 'unknown',
+      },
+      {
+        name: 'writer clock ahead',
+        body: snapshotBody({ timestampMs: SKEWED_TS, usedPct: 42 }),
+        rebuildAt: SKEWED_TS - 10 * SECOND,
+        expected: 'unknown',
+      },
+    ];
+    for (const { name, body, rebuildAt, expected } of cases) {
+      const clock = fakeClock(T0);
+      const posts: GaugeCardViewModel[][] = [];
+      const first = realPipeline(clock, { body }, posts);
+      await settle();
+      await first.readAt(rebuildAt);
+      first.loop.dispose();
+
+      const postsBefore = posts.length;
+      const rebuilt = realPipeline(clock, { body }, posts);
+      await settle();
+      assert.equal(posts.length, postsBefore + 1, `${name}: the rebuilt loop posts at once`);
+      assert.notEqual(rebuilt.card().session.state, 'fresh', name);
+      assert.equal(rebuilt.classify(), expected, name);
+      rebuilt.loop.dispose();
+    }
+  });
+
+  test('An extension reload classifies exactly like the stateless rule', async () => {
+    const timestamps: Array<number | undefined> = [T0, undefined, SKEWED_TS];
+    const instants = [
+      T0 + 6 * MINUTE,
+      SKEWED_TS - 10 * SECOND,
+      SKEWED_TS - 5001,
+      SKEWED_TS - 5000,
+      SKEWED_TS + 5 * MINUTE,
+      SKEWED_TS + 5 * MINUTE + 1,
+    ];
+    for (const timestampMs of timestamps) {
+      const timestamp = timestampMs === undefined ? undefined : new Date(timestampMs).toISOString();
+      for (const instant of instants) {
+        const clock = fakeClock(instant);
+        const reloaded = realPipeline(clock, {
+          body: snapshotBody({
+            ...(timestampMs !== undefined ? { timestampMs } : {}),
+            usedPct: 42,
+          }),
+        });
+        await settle();
+        const expected = classifyWriterFreshness(parseWriterTimestamp(timestamp), instant);
+        assert.equal(reloaded.classify(), expected, `${timestamp ?? 'none'} read at ${instant}`);
+        reloaded.loop.dispose();
+      }
+    }
+  });
+
+  test('A superseded loop whose gather completes late never posts over the newer loop', async () => {
+    const clock = fakeClock(T0);
+    const posts: GaugeCardViewModel[][] = [];
+    let resolveStale: (value: readonly SourceCandidate[]) => void = () => {};
+    const staleGather = new Promise<readonly SourceCandidate[]>((r) => {
+      resolveStale = r;
+    });
+    const timers = fakeTimers();
+    const superseded = createNativeStatusRefreshLoop(
+      baseOptions({
+        configuredAgents: ['claude-code'],
+        now: clock.now,
+        setIntervalFn: timers.setIntervalFn,
+        clearIntervalFn: timers.clearIntervalFn,
+        statFile: async () => ({ isDirectory: () => false }),
+        watcherFactory: (): CockpitWatcherLike => new FakeWatcher(),
+        gatherCandidates: (): Promise<readonly SourceCandidate[]> => staleGather,
+        buildViewModels: buildGaugeCardViewModels,
+        post: (vms: GaugeCardViewModel[]): void => {
+          posts.push(vms);
+        },
+      }),
+    );
+    await settle();
+    assert.equal(posts.length, 0, 'the superseded gather is still pending');
+    superseded.dispose();
+
+    const current = realPipeline(
+      clock,
+      { body: snapshotBody({ timestampMs: T0, usedPct: 42 }) },
+      posts,
+    );
+    await settle();
+    const postCount = posts.length;
+    assert.equal(postCount, 1);
+    const currentPost = posts.at(-1);
+
+    resolveStale([claudeCandidate({ producedAtMs: T0, session: { usedPct: 99 } })]);
+    await settle();
+    await settle();
+    assert.equal(posts.length, postCount, 'the superseded loop never posts');
+    assert.equal(posts.at(-1), currentPost);
+    assert.equal(current.card().session.usedPct, 42);
+    current.loop.dispose();
   });
 });
