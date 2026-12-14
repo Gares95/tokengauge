@@ -23,6 +23,8 @@
 //  - VALUE selection is INDEPENDENT of workspace/session identity and capture
 //    time. Identity is ONLY collision metadata for the degraded label — never
 //    permission to lower the gauge.
+//  - Keeping the highest in-window value is a deliberate display policy,
+//    not a claim that the provider's reported usage cannot go down.
 //
 // Degraded label (decoupled from value): when live writer-interleave evidence
 // proves concurrent writers (see the multi-session rework section below), the card is degraded
@@ -199,6 +201,8 @@ interface MetricHold {
   resetMs: number | undefined;
   usedPct: number | undefined;
   leftPct: number | undefined;
+  // When the sample that last accepted or confirmed the value was written; undefined is unknown.
+  evidenceAtMs: number | undefined;
 }
 
 // Sentinel windowKey used when a metric carries no resetsAt — treated as the
@@ -233,8 +237,20 @@ export function createClaudeSnapshotStabilityGate(
   // reading). Used both for the emitted value and the after-valid injection.
   let heldCandidate: SourceCandidate | undefined;
   const holds: Record<Metric, MetricHold> = {
-    session: { windowKey: SAME_WINDOW, resetMs: undefined, usedPct: undefined, leftPct: undefined },
-    weekly: { windowKey: SAME_WINDOW, resetMs: undefined, usedPct: undefined, leftPct: undefined },
+    session: {
+      windowKey: SAME_WINDOW,
+      resetMs: undefined,
+      usedPct: undefined,
+      leftPct: undefined,
+      evidenceAtMs: undefined,
+    },
+    weekly: {
+      windowKey: SAME_WINDOW,
+      resetMs: undefined,
+      usedPct: undefined,
+      leftPct: undefined,
+      evidenceAtMs: undefined,
+    },
   };
 
   // Collision tracking (degraded label ONLY; identity NEVER
@@ -295,6 +311,7 @@ export function createClaudeSnapshotStabilityGate(
   function reduceMetric(
     metric: Metric,
     window: { usedPct?: number; leftPct?: number; resetsAt?: string } | undefined,
+    incomingAnchorMs: number | undefined,
   ): { usedPct?: number; leftPct?: number; resetsAt?: string } | undefined {
     const hold = holds[metric];
     if (window === undefined || window.usedPct === undefined) {
@@ -334,6 +351,7 @@ export function createClaudeSnapshotStabilityGate(
       hold.resetMs = incomingResetMs;
       hold.usedPct = window.usedPct;
       hold.leftPct = window.leftPct;
+      hold.evidenceAtMs = incomingAnchorMs;
     } else {
       // Same window (equal reset / unparseable either side / first observation).
       // Accept higher usedPct; reject lower.
@@ -343,6 +361,7 @@ export function createClaudeSnapshotStabilityGate(
       }
       if (hold.usedPct === undefined || window.usedPct >= hold.usedPct) {
         hold.usedPct = window.usedPct;
+        hold.evidenceAtMs = incomingAnchorMs;
         // leftPct moves to the MIN (conservative — least remaining).
         if (window.leftPct !== undefined) {
           hold.leftPct =
@@ -361,17 +380,32 @@ export function createClaudeSnapshotStabilityGate(
     };
   }
 
-  // Build the emitted candidate from the incoming one with the conservative
-  // session/weekly values folded in. The incoming candidate supplies all other
-  // fields (cost/model/context/scope/identity) verbatim.
+  // A held value is only as fresh as the accepted native sample that last
+  // supported it. A rejected lower or older-window sample does not confirm it, so
+  // restamping it with the incoming time would let a lagging writer keep an old
+  // maximum looking fresh indefinitely. The candidate takes the oldest time because
+  // the incoming model, context and cost share its one anchor, and unknown wins
+  // because a fold must never turn unknown evidence into known.
   function withConservativeValues(incoming: SourceCandidate): {
     candidate: SourceCandidate;
   } {
-    const session = reduceMetric('session', incoming.session);
-    const weekly = reduceMetric('weekly', incoming.weekly);
+    const { producedAtMs: incomingAnchorMs, ...rest } = incoming;
+    const session = reduceMetric('session', incoming.session, incomingAnchorMs);
+    const weekly = reduceMetric('weekly', incoming.weekly, incomingAnchorMs);
+
+    const anchors = [incomingAnchorMs];
+    for (const metric of ['session', 'weekly'] as const) {
+      if (holds[metric].usedPct !== undefined) {
+        anchors.push(holds[metric].evidenceAtMs);
+      }
+    }
+    const producedAtMs = anchors.every((a): a is number => a !== undefined)
+      ? Math.min(...anchors)
+      : undefined;
 
     const candidate: SourceCandidate = {
-      ...incoming,
+      ...rest,
+      ...(producedAtMs !== undefined ? { producedAtMs } : {}),
       ...(session !== undefined ? { session } : {}),
       ...(weekly !== undefined ? { weekly } : {}),
     };

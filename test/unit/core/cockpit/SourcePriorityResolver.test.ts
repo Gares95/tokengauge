@@ -313,3 +313,77 @@ suite('SourcePriorityResolver: unknown freshness', () => {
     assert.equal('producedAtMs' in (inputs[0] as SourceCandidate), false);
   });
 });
+
+suite('SourcePriorityResolver: stats-cache keeps its own freshness', () => {
+  function unknownSnapshot(over: Partial<SourceCandidate> = {}): SourceCandidate {
+    return {
+      sourceTier: 'statusline_snapshot',
+      scope: { provider: 'anthropic', agent: 'claude-code' },
+      session: { usedPct: 70 },
+      ...over,
+    };
+  }
+
+  const statsCache = (): SourceCandidate =>
+    candidate({ sourceTier: 'stats_cache_snapshot', cost: 3.14, model: 'claude-sonnet' });
+
+  test('An unknown snapshot without cost leaves the fresh stats-cache cost as it is', () => {
+    const cost = resolve([unknownSnapshot(), statsCache()], { now: clock }).cost;
+    assert.equal(cost.value, 3.14);
+    assert.equal(cost.sourceTier, 'stats_cache_snapshot');
+    assert.equal(cost.reason, undefined);
+    assert.equal(cost.confidence, 'medium');
+  });
+
+  test('An unknown snapshot cost still outranks stats-cache and is shown stale', () => {
+    const cost = resolve([unknownSnapshot({ cost: 9.99 }), statsCache()], { now: clock }).cost;
+    assert.equal(cost.value, 9.99);
+    assert.equal(cost.sourceTier, 'statusline_snapshot');
+    assert.equal(cost.reason, 'native_status_stale');
+    assert.equal(cost.confidence, 'low');
+  });
+
+  test('The model follows the same tier rule beside an unknown snapshot', () => {
+    const fromStats = resolve([unknownSnapshot(), statsCache()], { now: clock }).model;
+    assert.equal(fromStats.value, 'claude-sonnet');
+    assert.equal(fromStats.sourceTier, 'stats_cache_snapshot');
+    assert.equal(fromStats.reason, undefined);
+    assert.equal(fromStats.confidence, 'medium');
+
+    const fromSnapshot = resolve([unknownSnapshot({ model: 'claude-opus' }), statsCache()], {
+      now: clock,
+    }).model;
+    assert.equal(fromSnapshot.value, 'claude-opus');
+    assert.equal(fromSnapshot.sourceTier, 'statusline_snapshot');
+    assert.equal(fromSnapshot.reason, 'native_status_stale');
+    assert.equal(fromSnapshot.confidence, 'low');
+  });
+
+  test('A session-only Claude snapshot, unknown or stale, never changes stats-cache fields', () => {
+    const claudeVariants: Record<string, SourceCandidate> = {
+      unknown: unknownSnapshot(),
+      stale: unknownSnapshot({ producedAtMs: NOW - 6 * 60_000 }),
+    };
+    for (const [label, claude] of Object.entries(claudeVariants)) {
+      const stats = statsCache();
+      const before = structuredClone(stats);
+      const alone = resolve([stats], { now: clock });
+      const beside = resolve([claude, stats], { now: clock });
+      for (const field of ['cost', 'model'] as const) {
+        const pick = (state: typeof alone) => {
+          const f = state[field];
+          return {
+            value: f.value,
+            sourceTier: f.sourceTier,
+            accuracyLabel: f.accuracyLabel,
+            reason: f.reason,
+            confidence: f.confidence,
+            freshnessMs: f.freshnessMs,
+          };
+        };
+        assert.deepEqual(pick(beside), pick(alone), `${label} ${field}`);
+      }
+      assert.deepEqual(stats, before, label);
+    }
+  });
+});
