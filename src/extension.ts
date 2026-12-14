@@ -234,7 +234,7 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
 
     // A per-loop-lifetime stability gate sits between the
     // gatherer and the builder. It holds the last-accepted Claude statusLine
-    // value (monotonic by the writer's capture time) and degrades to
+    // value per reset window (never lowered without a newer reset) and degrades to
     // `snapshot_writer_collision` when competing sessions overwrite one shared
     // snapshot file — so the gauge never silently reverts/flaps. A fresh
     // instance is built here on every (re)build, resetting its memory on

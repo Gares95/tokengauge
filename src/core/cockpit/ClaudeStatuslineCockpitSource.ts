@@ -23,6 +23,7 @@ import type { IdHasher } from '../../security/IdHasher';
 import { redactString } from '../../security/Redactor';
 import { PrivacyViolationError } from '../diagnostics/errors';
 import type { SourceCandidate } from './SourcePriorityResolver';
+import { parseWriterTimestamp, writerSampleAnchorMs } from './writerTimestampFreshness';
 
 export interface ClaudeStatuslineCockpitSourceDeps {
   readonly hasher: IdHasher;
@@ -104,16 +105,6 @@ function contextFields(
   };
 }
 
-// Parse the writer's ISO `timestamp` to epoch ms. A non-string, empty, or
-// unparseable value yields undefined (never NaN on the candidate).
-function parseSnapshotTimestamp(timestamp: string | undefined): number | undefined {
-  if (typeof timestamp !== 'string' || timestamp.length === 0) {
-    return undefined;
-  }
-  const ms = Date.parse(timestamp);
-  return Number.isNaN(ms) ? undefined : ms;
-}
-
 export function snapshotToCockpitCandidate(
   rawSnapshot: unknown,
   deps: ClaudeStatuslineCockpitSourceDeps,
@@ -140,25 +131,16 @@ export function snapshotToCockpitCandidate(
   const context = contextFields(snapshot.context_window);
   const cost = snapshot.cost?.total_cost_usd;
 
-  // Thread the WRITER's own capture time onto the
-  // candidate. A valid ISO `timestamp` → epoch ms; absent/garbage → undefined
-  // (the stability gate then falls back to its capturedAt-unavailable tie-break).
-  const snapshotCapturedAtMs = parseSnapshotTimestamp(snapshot.timestamp);
-
-  // Freshness is the age of the SAMPLE, not of this read: the loop re-reads the
-  // same file every poll, so a read-time stamp would keep an hours-old snapshot
-  // "fresh" forever. Anchor producedAtMs to the writer's capture time when it is
-  // valid and not in the future; a future-dated (clock-skewed), absent, or
-  // unparseable timestamp falls back to the read time.
-  const nowMs = deps.now().getTime();
-  const producedAtMs =
-    snapshotCapturedAtMs !== undefined && snapshotCapturedAtMs < nowMs
-      ? snapshotCapturedAtMs
-      : nowMs;
+  // Freshness is the writer's own timestamp because every poll re-reads the
+  // file. A missing or unusable timestamp, or one more than 5 s ahead of this
+  // clock, leaves freshness unknown instead of falling back to the read time,
+  // which would keep an old sample fresh forever.
+  const snapshotCapturedAtMs = parseWriterTimestamp(snapshot.timestamp);
+  const producedAtMs = writerSampleAnchorMs(snapshotCapturedAtMs, deps.now().getTime());
 
   return {
     sourceTier: 'statusline_snapshot',
-    producedAtMs,
+    ...(producedAtMs !== undefined ? { producedAtMs } : {}),
     ...(snapshotCapturedAtMs !== undefined ? { snapshotCapturedAtMs } : {}),
     scope: { provider: 'anthropic', agent: 'claude-code', model: snapshot.model.id },
     confidence: 'high',

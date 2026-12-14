@@ -9,7 +9,8 @@
 // per-field-class threshold is surfaced as DEGRADED (reason native_status_stale,
 // confidence lowered) — NOT silently dropped. Tie-break order: higher tier
 // first, then fresher. A stale native value is still shown UNLESS a non-stale
-// higher-or-equal-tier candidate exists for that field.
+// higher-or-equal-tier candidate exists for that field. A candidate whose
+// freshness is unknown (no producedAtMs) is treated as stale and carries no age.
 //
 // Native-only: the cockpit resolves among native Claude/Codex candidates. When
 // no native candidate is available a field resolves `unavailable` (reason
@@ -47,12 +48,11 @@ export const FRESHNESS_DETAIL_MS = 60 * 60 * 1000; // 60 minutes
 // fields simply do not compete for that slot.
 export interface SourceCandidate {
   readonly sourceTier: SourceTier;
-  readonly producedAtMs: number;
-  // The WRITER's own capture time (parsed from the snapshot
-  // `timestamp`). For the Claude statusLine candidate `producedAtMs` is anchored
-  // to this value when it is valid and not future-dated (otherwise read time), so
-  // an unchanged file re-read every poll still ages toward stale. Undefined when
-  // the snapshot carries no usable timestamp.
+  // Sample evidence time; absent = freshness unknown (last-known, no age), never the read time.
+  readonly producedAtMs?: number;
+  // The writer's strictly parsed timestamp, kept even when it is too far ahead to
+  // anchor freshness so the Source Doctor can say why freshness is unknown.
+  // Undefined when the snapshot has no usable timestamp.
   readonly snapshotCapturedAtMs?: number;
   readonly scope: {
     readonly provider: ProviderId;
@@ -127,7 +127,7 @@ function freshnessThreshold(field: FieldOrClass): number {
 interface FieldCandidate<T> {
   readonly tier: SourceTier;
   readonly value: T;
-  readonly producedAtMs: number;
+  readonly producedAtMs?: number;
   readonly confidence?: Confidence;
 }
 
@@ -149,12 +149,18 @@ function selectField<T>(
 
   const nowMs = ctx.now().getTime();
   const threshold = freshnessThreshold(field);
-  const isStale = (c: FieldCandidate<T>): boolean => nowMs - c.producedAtMs > threshold;
+  const isStale = (c: FieldCandidate<T>): boolean =>
+    c.producedAtMs === undefined || nowMs - c.producedAtMs > threshold;
 
-  // Rank: strongest tier first; tie-break fresher (smaller age).
+  // Rank: strongest tier first; tie-break fresher (smaller age), with a known
+  // anchor ahead of an unknown one.
   const ranked = [...eligible].sort((a, b) => {
     const tierDelta = rankOf(b.tier, field) - rankOf(a.tier, field);
     if (tierDelta !== 0) return tierDelta;
+    if (a.producedAtMs === undefined || b.producedAtMs === undefined) {
+      if (a.producedAtMs === b.producedAtMs) return 0;
+      return a.producedAtMs === undefined ? 1 : -1;
+    }
     return a.producedAtMs > b.producedAtMs ? -1 : a.producedAtMs < b.producedAtMs ? 1 : 0;
   });
 
@@ -173,7 +179,7 @@ function selectField<T>(
       value: top.value,
       sourceTier: top.tier,
       accuracyLabel: accuracyFor(top.tier),
-      freshnessMs: nowMs - top.producedAtMs,
+      ...(top.producedAtMs !== undefined ? { freshnessMs: nowMs - top.producedAtMs } : {}),
       confidence: 'low',
       reason: 'native_status_stale',
     };
@@ -202,7 +208,7 @@ function collect<T>(
       out.push({
         tier: c.sourceTier,
         value,
-        producedAtMs: c.producedAtMs,
+        ...(c.producedAtMs !== undefined ? { producedAtMs: c.producedAtMs } : {}),
         ...(c.confidence !== undefined ? { confidence: c.confidence } : {}),
       });
     }

@@ -253,3 +253,63 @@ suite('SourcePriorityResolver: per-field selection', () => {
     assert.equal(unavailable.session.usedPct.accuracyLabel, undefined);
   });
 });
+
+suite('SourcePriorityResolver: unknown freshness', () => {
+  function unknownFreshness(usedPct: number): SourceCandidate {
+    return {
+      sourceTier: 'statusline_snapshot',
+      scope: { provider: 'anthropic', agent: 'claude-code' },
+      session: { usedPct },
+    };
+  }
+
+  test('An unknown-freshness candidate alone is shown stale and low with no age', () => {
+    const state = resolve([unknownFreshness(70)], { now: clock });
+    const field = state.session.usedPct;
+    assert.equal(field.available, true);
+    assert.equal(field.value, 70);
+    assert.equal(field.sourceTier, 'statusline_snapshot');
+    assert.equal(field.accuracyLabel, 'proxy_reported');
+    assert.equal(field.reason, 'native_status_stale');
+    assert.equal(field.confidence, 'low');
+    assert.equal(field.freshnessMs, undefined);
+  });
+
+  test('A fresh anchored candidate of the same tier beats an unknown one', () => {
+    for (const order of ['unknown first', 'anchored first'] as const) {
+      const fresh = candidate({ session: { usedPct: 50 } });
+      const unknown = unknownFreshness(70);
+      const candidates = order === 'unknown first' ? [unknown, fresh] : [fresh, unknown];
+      const field = resolve(candidates, { now: clock }).session.usedPct;
+      assert.equal(field.value, 50, order);
+      assert.equal(field.reason, undefined, order);
+      assert.equal(field.freshnessMs, 0, order);
+    }
+  });
+
+  test('A stale anchored candidate of the same tier ranks before an unknown one', () => {
+    const ageMs = FRESHNESS_LIMIT_MS + 60_000;
+    for (const order of ['unknown first', 'anchored first'] as const) {
+      const stale = candidate({ producedAtMs: NOW - ageMs, session: { usedPct: 50 } });
+      const unknown = unknownFreshness(70);
+      const candidates = order === 'unknown first' ? [unknown, stale] : [stale, unknown];
+      const field = resolve(candidates, { now: clock }).session.usedPct;
+      assert.equal(field.value, 50, order);
+      assert.equal(field.reason, 'native_status_stale', order);
+      assert.equal(field.confidence, 'low', order);
+      assert.equal(field.freshnessMs, ageMs, order);
+    }
+  });
+
+  test('Resolving never mutates or adds producedAtMs on its inputs', () => {
+    const inputs: SourceCandidate[] = [
+      unknownFreshness(70),
+      candidate({ producedAtMs: NOW - FRESHNESS_LIMIT_MS - 1, session: { usedPct: 50 } }),
+      candidate({ sourceTier: 'stats_cache_snapshot', cost: 1.5 }),
+    ];
+    const before = structuredClone(inputs);
+    resolve(inputs, { now: clock });
+    assert.deepEqual(inputs, before);
+    assert.equal('producedAtMs' in (inputs[0] as SourceCandidate), false);
+  });
+});

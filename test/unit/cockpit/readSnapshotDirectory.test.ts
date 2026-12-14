@@ -360,6 +360,132 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
     assert.equal(state.session.usedPct.value, 50);
   });
 
+  // A merge must never present unknown evidence as fresh: one contributing
+  // writer whose freshness cannot be established makes the whole merge unknown.
+  function bodyWithTimestamp(
+    over: Parameters<typeof snapshotBody>[0],
+    timestamp: string | undefined,
+  ): string {
+    const body = JSON.parse(snapshotBody(over)) as Record<string, unknown>;
+    if (timestamp === undefined) {
+      delete body.timestamp;
+    } else {
+      body.timestamp = timestamp;
+    }
+    return JSON.stringify(body);
+  }
+
+  function assertUnknownMerge(out: ReturnType<typeof read>): void {
+    assert.equal(out.status, 'snapshot_dir_multi_writer');
+    const merged = out.candidate as SourceCandidate;
+    assert.equal('producedAtMs' in merged, false);
+    assert.equal(merged.unavailableReason, 'snapshot_writer_collision');
+    const field = resolve([merged], { now: () => NOW }).session.usedPct;
+    assert.equal(field.available, true);
+    assert.equal(field.reason, 'native_status_stale');
+    assert.equal(field.confidence, 'low');
+    assert.equal(field.freshnessMs, undefined);
+  }
+
+  test('A merge with any input of unknown freshness is unknown and degraded', () => {
+    const tenMinutesAhead = new Date(NOW_MS + 10 * 60_000).toISOString();
+    for (const s2Timestamp of [undefined, tenMinutesAhead]) {
+      const out = read([
+        {
+          name: fileName(S1),
+          mtimeMs: NOW_MS - 5_000,
+          body: snapshotBody({ sessionHash: S1, usedPct: 40 }),
+        },
+        {
+          name: fileName(S2),
+          mtimeMs: NOW_MS - 6_000,
+          body: bodyWithTimestamp({ sessionHash: S2, usedPct: 50 }, s2Timestamp),
+        },
+      ]);
+      assertUnknownMerge(out);
+      assert.equal(out.candidate?.session?.usedPct, 50);
+    }
+  });
+
+  test('Inputs at most 5 s ahead keep their own timestamps in the merge', () => {
+    const out = read([
+      {
+        name: fileName(S1),
+        mtimeMs: NOW_MS - 5_000,
+        body: bodyWithTimestamp(
+          { sessionHash: S1, usedPct: 40 },
+          new Date(NOW_MS + 3_000).toISOString(),
+        ),
+      },
+      {
+        name: fileName(S2),
+        mtimeMs: NOW_MS - 6_000,
+        body: bodyWithTimestamp(
+          { sessionHash: S2, usedPct: 50 },
+          new Date(NOW_MS + 4_000).toISOString(),
+        ),
+      },
+    ]);
+    assert.equal(out.status, 'snapshot_dir_multi_writer');
+    assert.equal(out.candidate?.producedAtMs, NOW_MS + 3_000);
+    const field = resolve([out.candidate as SourceCandidate], { now: () => NOW }).session.usedPct;
+    assert.equal(field.reason, undefined);
+    assert.equal(field.value, 50);
+  });
+
+  test('A valueless active writer without a timestamp also makes the merge unknown', () => {
+    const out = read([
+      {
+        name: fileName(S1),
+        mtimeMs: NOW_MS - 5_000,
+        body: snapshotBody({ sessionHash: S1, usedPct: 40 }),
+      },
+      {
+        name: fileName(S2),
+        mtimeMs: NOW_MS - 6_000,
+        body: bodyWithTimestamp({ sessionHash: S2, omitRateLimits: true }, undefined),
+      },
+    ]);
+    assert.equal(out.activeWriters, 2);
+    assertUnknownMerge(out);
+    assert.equal(out.candidate?.session?.usedPct, 40);
+  });
+
+  test('A merge made unknown by one writer leaves stats-cache freshness untouched', () => {
+    const out = read([
+      {
+        name: fileName(S1),
+        mtimeMs: NOW_MS - 5_000,
+        body: snapshotBody({ sessionHash: S1, usedPct: 40 }),
+      },
+      {
+        name: fileName(S2),
+        mtimeMs: NOW_MS - 6_000,
+        body: bodyWithTimestamp({ sessionHash: S2, usedPct: 50 }, undefined),
+      },
+    ]);
+    assertUnknownMerge(out);
+    const statsCache: SourceCandidate = {
+      sourceTier: 'stats_cache_snapshot',
+      producedAtMs: NOW_MS,
+      scope: { provider: 'anthropic', agent: 'claude-code' },
+      cost: 3.14,
+      model: 'claude-fable-5',
+    };
+    const statsCacheBefore = structuredClone(statsCache);
+    const ctx = { now: () => NOW };
+    const together = resolve([out.candidate as SourceCandidate, statsCache], ctx);
+    const alone = resolve([statsCache], ctx);
+    assert.deepEqual(together.cost, alone.cost);
+    assert.deepEqual(together.model, alone.model);
+    assert.equal(together.cost.value, 3.14);
+    assert.equal(together.cost.sourceTier, 'stats_cache_snapshot');
+    assert.equal(together.cost.reason, undefined);
+    assert.equal(together.model.value, 'claude-fable-5');
+    assert.equal(together.model.reason, undefined);
+    assert.deepEqual(statsCache, statsCacheBefore);
+  });
+
   test('Exposes the documented TTL, cap, and strict filename pattern', () => {
     assert.equal(ACTIVE_WRITER_TTL_MS, 90_000);
     assert.ok(MAX_SNAPSHOT_FILES <= 64, 'listing must stay bounded');
