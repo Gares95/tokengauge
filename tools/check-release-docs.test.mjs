@@ -100,8 +100,9 @@ function cleanDocs() {
       'The status bar may show `· Codex 42% weekly`. Codex shows `off` only when the probe is disabled. ' +
       'In snapshot directory mode there is no file watcher; directory mode is poll-only. ' +
       'vsce rewrites relative links to absolute blob/HEAD URLs; releases use merge or tag-pin delivery. ' +
-      "Claude Code runs the statusLine writer when it updates its status line, which includes every assistant response, and TokenGauge measures Claude freshness from the writer timestamp, so re-reading an unchanged snapshot never makes it fresh again. An idle Claude Code session reads stale after about 5 minutes. That is expected, not an error: send Claude Code a message and the next sample is fresh. A snapshot whose writer timestamp is missing, is not a valid date and time with a time zone, or is more than 5 seconds ahead of VS Code's clock is still read: it shows the last-known value with unknown freshness, and the Source Doctor reports which. If the writer's clock runs ahead of VS Code's, an unchanged sample that first showed unknown freshness can read fresh for up to about 5 minutes once VS Code's clock reaches its timestamp. That is a limitation of judging freshness by clock time, not a sign of a new write; correcting the clock resolves it. A snapshot that is malformed as a whole, including one whose `timestamp` field is empty, longer than 64 characters or not text, is different: the strict snapshot schema rejects it, TokenGauge reads nothing from it and keeps only a value it already had as last known, and the Source Doctor reports the snapshot as rejected. " +
+      "Claude Code runs the statusLine writer when it updates its status line, which includes every assistant response, and TokenGauge measures Claude freshness from the writer timestamp, so re-reading an unchanged snapshot does not extend its freshness window. An idle Claude Code session reads stale after about 5 minutes. That is expected, not an error: send Claude Code a message, and a new valid snapshot can restore fresh status when it supports the displayed values. A snapshot whose writer timestamp is missing, is not a valid date and time with a time zone, or is more than 5 seconds ahead of VS Code's clock is still read: it shows the last-known value with unknown freshness, and in single-file mode the Source Doctor reports which. If the writer's clock runs ahead of VS Code's, an unchanged sample that first showed unknown freshness can read fresh for up to about 5 minutes once VS Code's clock reaches its timestamp. That is a limitation of judging freshness by clock time, not a sign of a new write; correcting the clock resolves it. A snapshot that is malformed as a whole, including one whose `timestamp` field is empty, longer than 64 characters or not text, is different: the strict snapshot schema rejects it, TokenGauge reads nothing from it and keeps only a value it already had as last known, and in single-file mode the Source Doctor reports the snapshot as rejected. " +
       "When TokenGauge keeps an earlier, higher Claude usage value, a newer snapshot reporting a lower value in the same usage window does not refresh that value's freshness. The card can therefore show last-known data even while Claude Code keeps writing snapshots. " +
+      "In snapshot-directory mode it does not check each writer's timestamp yet, so a successful directory check does not mean every writer's timestamp is usable. " +
       'See [PRIVACY.md](PRIVACY.md) and jump to [setup](#quick-start).\n',
     '.vscodeignore':
       '**\n!dist/\n!package.json\n!README.md\n!LICENSE\n!CHANGELOG.md\n!THIRD_PARTY_NOTICES.md\n',
@@ -836,6 +837,48 @@ runFixture(
       'the fixture mutation must remove the kept-value sentence',
     );
     assert(result.status !== 0, 'README without the kept-value sentence should fail');
+    assert(
+      result.output.includes('missing-idle-staleness-guidance'),
+      'expected missing-idle-staleness-guidance rule',
+    );
+  },
+);
+
+runFixture(
+  'missing-idle-staleness-guidance-single-file',
+  (docs) => {
+    docs['README.md'] = docs['README.md'].replace(
+      'in single-file mode the Source Doctor reports which',
+      'the Source Doctor reports which',
+    );
+  },
+  (result, docs) => {
+    assert(
+      !docs['README.md'].includes('in single-file mode the Source Doctor reports which'),
+      'the fixture mutation must remove the single-file qualifier',
+    );
+    assert(result.status !== 0, 'README without the single-file qualifier should fail');
+    assert(
+      result.output.includes('missing-idle-staleness-guidance'),
+      'expected missing-idle-staleness-guidance rule',
+    );
+  },
+);
+
+runFixture(
+  'missing-idle-staleness-guidance-directory',
+  (docs) => {
+    docs['README.md'] = docs['README.md'].replace(
+      "In snapshot-directory mode it does not check each writer's timestamp yet, so a successful directory check does not mean every writer's timestamp is usable. ",
+      '',
+    );
+  },
+  (result, docs) => {
+    assert(
+      !docs['README.md'].includes("does not check each writer's timestamp yet"),
+      'the fixture mutation must remove the directory-mode sentence',
+    );
+    assert(result.status !== 0, 'README without the directory-mode limitation should fail');
     assert(
       result.output.includes('missing-idle-staleness-guidance'),
       'expected missing-idle-staleness-guidance rule',

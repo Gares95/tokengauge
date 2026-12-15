@@ -48,7 +48,9 @@ export const FRESHNESS_DETAIL_MS = 60 * 60 * 1000; // 60 minutes
 // fields simply do not compete for that slot.
 export interface SourceCandidate {
   readonly sourceTier: SourceTier;
-  // Sample evidence time; absent = freshness unknown (last-known, no age), never the read time.
+  // Evidence time, set by each source: a Claude statusLine candidate uses the writer's timestamp,
+  // never the read time; other sources use their own read or probe time. Absent means freshness
+  // is unknown (shown last-known, with no age).
   readonly producedAtMs?: number;
   // The writer's strictly parsed timestamp, kept even when it is too far ahead to
   // anchor freshness so the Source Doctor can say why freshness is unknown.
