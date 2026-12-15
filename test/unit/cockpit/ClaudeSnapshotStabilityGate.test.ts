@@ -2067,7 +2067,7 @@ suite('ClaudeSnapshotStabilityGate: expired held windows stop anchoring freshnes
     return {
       feed(atMs: number, candidate: SourceCandidate): SourceCandidate {
         clock.set(atMs);
-        return claudeOf(gate.step([candidate]));
+        return claudeOf(gate.settle(gate.step([candidate]), atMs));
       },
       shown(atMs: number, candidate: SourceCandidate): SourceCandidate {
         clock.set(atMs);
@@ -2250,5 +2250,322 @@ suite('ClaudeSnapshotStabilityGate: expired held windows stop anchoring freshnes
     const after = h.feed(T + 21 * MINUTE, sessionOnly(42, T + 21 * MINUTE));
     assert.equal(after.producedAtMs, T + 21 * MINUTE);
     assert.equal(sessionField(after, T + 21 * MINUTE).reason, undefined);
+  });
+});
+
+// The gate's step runs before the Codex probe and the stabilization pass runs
+// after it. settle decides which held evidence counts at the same instant the
+// pass decides which windows are shown, whatever the clock did in between.
+suite('ClaudeSnapshotStabilityGate: one evaluation instant for evidence and visibility', () => {
+  const T = Date.parse('2026-06-11T12:00:00.000Z');
+  const SECOND = 1000;
+  const MINUTE = 60 * SECOND;
+  const DAY = 24 * 60 * MINUTE;
+  const R = T + 3 * DAY;
+  const SESSION_RESET = new Date(R + 4 * 60 * MINUTE).toISOString();
+  const WEEKLY_RESET = new Date(R).toISOString();
+  const CODEX: SourceCandidate = {
+    sourceTier: 'codex_status_snapshot',
+    producedAtMs: T,
+    scope: { provider: 'openai', agent: 'codex' },
+    session: { usedPct: 55 },
+  };
+
+  function sample(
+    usedPct: number,
+    anchorMs: number | 'unknown',
+    over: { weeklyUsedPct?: number; workspaceHash?: string } = {},
+  ): SourceCandidate {
+    return claudeSnapshot({
+      usedPct,
+      workspaceHash: over.workspaceHash ?? WS_A,
+      resetsAt: SESSION_RESET,
+      anchorMs,
+      ...(over.weeklyUsedPct !== undefined
+        ? { weeklyUsedPct: over.weeklyUsedPct, weeklyResetsAt: WEEKLY_RESET }
+        : {}),
+    });
+  }
+
+  function harness() {
+    const clock = clockFrom(T);
+    let clockReads = 0;
+    const gate = createClaudeSnapshotStabilityGate({
+      now: () => {
+        clockReads += 1;
+        return clock.now();
+      },
+    });
+    const pass = createCockpitStabilizationPass({
+      now: () => {
+        throw new Error('the pass must use the supplied instant');
+      },
+    });
+    return {
+      refresh(stepAt: number, instant: number, candidates: readonly SourceCandidate[]) {
+        clock.set(stepAt);
+        const gated = gate.step(candidates);
+        const readsBefore = clockReads;
+        const settled = gate.settle(gated, instant);
+        assert.equal(clockReads, readsBefore, 'settle reads no clock');
+        const shown = pass.step(settled, instant);
+        const [card] = buildGaugeCardViewModels({
+          candidates: shown,
+          configuredAgents: ['claude-code'],
+          now: () => new Date(instant),
+        });
+        assert.ok(card, 'expected a Claude card');
+        return {
+          gated: claudeValueOf(gated),
+          settled: claudeValueOf(settled),
+          shown: claudeValueOf(shown),
+          settledList: settled,
+          gatedList: gated,
+          card,
+        };
+      },
+    };
+  }
+
+  function claudeValueOf(candidates: readonly SourceCandidate[]): SourceCandidate {
+    const found = candidates.find(
+      (c) =>
+        c.scope.agent === 'claude-code' &&
+        c.sourceTier === 'statusline_snapshot' &&
+        (c.session !== undefined || c.weekly !== undefined),
+    );
+    assert.ok(found, 'expected a Claude statusline value');
+    return found;
+  }
+
+  function withoutAnchor(c: SourceCandidate): Omit<SourceCandidate, 'producedAtMs'> {
+    const { producedAtMs: _anchor, ...rest } = c;
+    return rest;
+  }
+
+  function carriedWeekly(weeklyAnchorMs: number | 'unknown' = T) {
+    const h = harness();
+    h.refresh(T, T, [sample(10, weeklyAnchorMs, { weeklyUsedPct: 30 })]);
+    const carriedAt = R - 80 * SECOND;
+    const carried = h.refresh(carriedAt, carriedAt, [sample(11, carriedAt)]);
+    assert.equal(carried.shown.weekly?.usedPct, 30);
+    return h;
+  }
+
+  test('A backward step between step and settle keeps the shown window and its days-old evidence', () => {
+    const h = carriedWeekly();
+    const stepAt = R + 2 * SECOND;
+    const out = h.refresh(stepAt, R - 58 * SECOND, [sample(12, stepAt), STATS_CACHE]);
+    assert.equal(out.gated.producedAtMs, T, 'the provisional anchor excludes nothing');
+    assert.equal(out.settled.producedAtMs, T);
+    assert.equal(out.shown.weekly?.usedPct, 30);
+    assert.equal(out.card.freshness, 'stale');
+    assert.deepEqual(withoutAnchor(out.settled), withoutAnchor(out.gated));
+    assert.equal(out.settledList[1], STATS_CACHE);
+  });
+
+  test('Unknown evidence on a shown window stays unknown across a backward step', () => {
+    const h = carriedWeekly('unknown');
+    const stepAt = R + 2 * SECOND;
+    const out = h.refresh(stepAt, R - 58 * SECOND, [sample(12, stepAt)]);
+    assert.equal('producedAtMs' in out.settled, false);
+    assert.equal(out.shown.weekly?.usedPct, 30);
+    assert.notEqual(out.card.freshness, 'fresh');
+
+    const after = carriedWeekly('unknown');
+    const forwardAt = R - 10 * SECOND;
+    const expired = after.refresh(forwardAt, R + 1, [sample(12, forwardAt)]);
+    assert.equal(
+      expired.settled.producedAtMs,
+      forwardAt,
+      'an expired window stops forcing unknown',
+    );
+    assert.equal(expired.shown.weekly, undefined);
+  });
+
+  test('A forward step across the reset excludes and hides the window at the same instant', () => {
+    const h = carriedWeekly();
+    const stepAt = R - 5 * SECOND;
+    const out = h.refresh(stepAt, R + 10 * SECOND, [sample(12, stepAt)]);
+    assert.equal(out.gated.producedAtMs, T);
+    assert.equal(out.settled.producedAtMs, stepAt);
+    assert.equal(out.shown.weekly, undefined);
+    assert.equal(out.card.freshness, 'fresh');
+  });
+
+  test('The reset instant counts the evidence and shows the window; one millisecond later neither', () => {
+    const stepAt = R - 10 * SECOND;
+    const atReset = carriedWeekly().refresh(stepAt, R, [sample(12, stepAt)]);
+    assert.equal(atReset.settled.producedAtMs, T);
+    assert.equal(atReset.shown.weekly?.usedPct, 30);
+
+    const afterReset = carriedWeekly().refresh(stepAt, R + 1, [sample(12, stepAt)]);
+    assert.equal(afterReset.settled.producedAtMs, stepAt);
+    assert.equal(afterReset.shown.weekly, undefined);
+    assert.equal(afterReset.shown.unavailableReason, 'native_window_reset_pending');
+  });
+
+  test('Without settle the gate output is never fresher than any held evidence', () => {
+    const h = carriedWeekly();
+    for (const atMs of [R - 30 * SECOND, R + 30 * SECOND, R + 60 * MINUTE]) {
+      const out = h.refresh(atMs, atMs, [sample(12, atMs)]);
+      assert.equal(out.gated.producedAtMs, T, `${(atMs - R) / SECOND}s from the reset`);
+    }
+  });
+
+  test('A window that applies again after a backward correction counts its original evidence again', () => {
+    for (const next of ['value-bearing', 'absent'] as const) {
+      const h = carriedWeekly();
+      const pastReset = R + 30 * SECOND;
+      const hidden = h.refresh(pastReset, pastReset, [sample(12, pastReset)]);
+      assert.equal(hidden.settled.producedAtMs, pastReset, next);
+      assert.equal(hidden.shown.weekly, undefined, next);
+
+      const correctedAt = R - 30 * SECOND;
+      const again = h.refresh(
+        correctedAt,
+        correctedAt,
+        next === 'value-bearing' ? [sample(13, correctedAt)] : [STATS_CACHE],
+      );
+      assert.equal(again.shown.weekly?.usedPct, 30, next);
+      assert.equal(again.settled.producedAtMs, T, next);
+      assert.equal(again.card.freshness, 'stale', next);
+    }
+  });
+
+  test('No refresh shows a value fresher than its evidence across a mixed clock sequence', () => {
+    type Step = {
+      stepAt: number;
+      instant: number;
+      input: readonly SourceCandidate[];
+      anchor: number | 'unknown';
+      weeklyShown: boolean;
+    };
+    const valueless = (workspaceHash: string): SourceCandidate => ({
+      ...valuelessClaudeSnapshot({ workspaceHash }),
+      producedAtMs: R,
+    });
+    const s = (offsetSeconds: number): number => R + offsetSeconds * SECOND;
+    const steps: Step[] = [
+      {
+        stepAt: T,
+        instant: T,
+        input: [sample(10, T, { weeklyUsedPct: 30 })],
+        anchor: T,
+        weeklyShown: true,
+      },
+      {
+        stepAt: s(-120),
+        instant: s(-120),
+        input: [sample(11, s(-120))],
+        anchor: T,
+        weeklyShown: true,
+      },
+      { stepAt: s(-105), instant: s(-165), input: [], anchor: T, weeklyShown: true },
+      { stepAt: s(-90), instant: s(-90), input: [valueless(WS_A)], anchor: T, weeklyShown: true },
+      { stepAt: s(2), instant: s(-58), input: [sample(12, s(2))], anchor: T, weeklyShown: true },
+      { stepAt: s(-43), instant: s(-43), input: [], anchor: T, weeklyShown: true },
+      { stepAt: s(5), instant: s(5), input: [], anchor: T, weeklyShown: false },
+      {
+        stepAt: s(-5),
+        instant: s(10),
+        input: [sample(13, s(-5))],
+        anchor: s(-5),
+        weeklyShown: false,
+      },
+      {
+        stepAt: s(20),
+        instant: s(20),
+        input: [sample(13, s(20), { workspaceHash: WS_B })],
+        anchor: s(20),
+        weeklyShown: false,
+      },
+      {
+        stepAt: s(25),
+        instant: s(25),
+        input: [sample(14, s(25))],
+        anchor: s(25),
+        weeklyShown: false,
+      },
+      {
+        stepAt: s(30),
+        instant: s(30),
+        input: [valueless(WS_B)],
+        anchor: s(25),
+        weeklyShown: false,
+      },
+      {
+        stepAt: s(35),
+        instant: s(35),
+        input: [sample(15, 'unknown')],
+        anchor: 'unknown',
+        weeklyShown: false,
+      },
+      { stepAt: s(40), instant: s(40), input: [], anchor: 'unknown', weeklyShown: false },
+      {
+        stepAt: s(200),
+        instant: s(200),
+        input: [sample(15, s(200))],
+        anchor: s(200),
+        weeklyShown: false,
+      },
+      { stepAt: s(210), instant: s(150), input: [], anchor: s(200), weeklyShown: false },
+      {
+        stepAt: s(220),
+        instant: s(-30),
+        input: [sample(16, s(220))],
+        anchor: T,
+        weeklyShown: true,
+      },
+    ];
+
+    const h = harness();
+    let observationAnchor: number | undefined;
+    let lastShown: number | undefined;
+    const seen = new Set<string>();
+    for (const [i, step] of steps.entries()) {
+      const label = `refresh ${i}`;
+      const out = h.refresh(step.stepAt, step.instant, [...step.input, STATS_CACHE, CODEX]);
+      const folded = step.input.some((c) => c.session !== undefined || c.weekly !== undefined);
+      if (folded) {
+        observationAnchor = step.input[0]?.producedAtMs;
+      }
+      const anchor = out.settled.producedAtMs;
+      seen.add(out.settled.unavailableReason ?? 'none');
+
+      assert.equal(anchor, step.anchor === 'unknown' ? undefined : step.anchor, label);
+      assert.equal(out.shown.weekly?.usedPct !== undefined, step.weeklyShown, label);
+      if (observationAnchor === undefined) {
+        assert.equal(anchor, undefined, `${label}: unknown evidence stays unknown`);
+      } else if (anchor !== undefined) {
+        assert.ok(anchor <= observationAnchor, `${label}: never newer than its own sample`);
+      }
+      if (step.weeklyShown && anchor !== undefined) {
+        assert.ok(anchor <= T, `${label}: a shown window's evidence counts`);
+      }
+      if (!folded && i > 0) {
+        assert.ok(
+          anchor === undefined || (lastShown !== undefined && anchor <= lastShown),
+          `${label}: a re-emission is never newer than the last shown`,
+        );
+      }
+      assert.deepEqual(withoutAnchor(out.settled), withoutAnchor(out.gated), label);
+      const others = out.settledList.filter((c) => c === STATS_CACHE || c === CODEX);
+      assert.equal(others.length, 2, `${label}: other candidates pass through untouched`);
+      assert.deepEqual(
+        out.settledList.filter((c) => c.sourceTier !== 'statusline_snapshot'),
+        out.gatedList.filter((c) => c.sourceTier !== 'statusline_snapshot'),
+        label,
+      );
+      lastShown = anchor;
+    }
+    for (const reason of [
+      'none',
+      'snapshot_incomplete_after_valid',
+      'native_temporarily_unavailable',
+      'snapshot_writer_collision',
+    ]) {
+      assert.ok(seen.has(reason), `the sequence covers ${reason}`);
+    }
   });
 });

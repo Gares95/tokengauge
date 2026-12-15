@@ -890,6 +890,7 @@ suite('NativeStatusRefreshLoop — per-tick transformCandidates seam', () => {
       trigger: 'manual',
       probeAttempted: true,
       manualProbeRefresh: true,
+      evaluatedAtMs: 1_700_000_000_000,
     });
 
     contexts.length = 0;
@@ -900,6 +901,7 @@ suite('NativeStatusRefreshLoop — per-tick transformCandidates seam', () => {
       trigger: 'poll',
       probeAttempted: false,
       manualProbeRefresh: false,
+      evaluatedAtMs: 1_700_000_005_000,
     });
     loop.dispose();
   });
@@ -1971,12 +1973,16 @@ suite('NativeStatusRefreshLoop — writer-anchored freshness through the real pi
     clock: ReturnType<typeof fakeClock>,
     file: { body: string },
     posts: GaugeCardViewModel[][] = [],
+    probe?: { run(): Promise<readonly SourceCandidate[]> },
   ) {
     const timers = fakeTimers();
     const hasher = new IdHasher('test-salt-0123456789');
     const gate = createClaudeSnapshotStabilityGate({ now: clock.now });
     const pass = createCockpitStabilizationPass({ now: clock.now });
     const emitted: (SourceCandidate | undefined)[] = [];
+    const contexts: RefreshTransformContext[] = [];
+    const settles: { merged: readonly SourceCandidate[]; settled: SourceCandidate[] }[] = [];
+    let afterGateStep: (() => void) | undefined;
     const loop = createNativeStatusRefreshLoop(
       baseOptions({
         snapshotPaths: [EXACT_PATH],
@@ -2002,14 +2008,26 @@ suite('NativeStatusRefreshLoop — writer-anchored freshness through the real pi
               codexVisible: false,
             }),
           );
+          const between = afterGateStep;
+          afterGateStep = undefined;
+          between?.();
+          return out;
+        },
+        ...(probe !== undefined ? { probeEnabled: true, runProbe: () => probe.run() } : {}),
+        transformCandidates: (
+          merged: readonly SourceCandidate[],
+          context: RefreshTransformContext,
+        ): readonly SourceCandidate[] => {
+          contexts.push(context);
+          const settled = gate.settle(merged, context.evaluatedAtMs);
+          settles.push({ merged, settled });
           emitted.push(
-            out.find(
+            settled.find(
               (c) => c.scope.agent === 'claude-code' && c.sourceTier === 'statusline_snapshot',
             ),
           );
-          return out;
+          return pass.step(settled, context.evaluatedAtMs);
         },
-        transformCandidates: (merged: readonly SourceCandidate[]) => pass.step(merged),
         buildViewModels: buildGaugeCardViewModels,
         post: (vms: GaugeCardViewModel[]): void => {
           posts.push(vms);
@@ -2033,8 +2051,14 @@ suite('NativeStatusRefreshLoop — writer-anchored freshness through the real pi
       loop,
       posts,
       emitted,
+      contexts,
+      settles,
       card,
       emittedAnchor,
+      // Runs once, right after the next refresh's gate step returns.
+      betweenStages(fn: () => void): void {
+        afterGateStep = fn;
+      },
       classify(): FreshnessClass {
         const state = card().session.state;
         if (emittedAnchor() === undefined) {
@@ -2394,5 +2418,283 @@ suite('NativeStatusRefreshLoop — writer-anchored freshness through the real pi
       }
     }
     p.loop.dispose();
+  });
+
+  // A weekly window reported once, three days before its reset, then carried
+  // beside session-only samples whose own 5h window stays current throughout.
+  const DAY = 24 * 60 * MINUTE;
+  const R = T0 + 3 * DAY;
+  const LATER_SESSION_RESET = new Date(R + 4 * 60 * MINUTE).toISOString();
+
+  function carriedWeeklyBody(timestampMs: number, usedPct: number, weeklyUsedPct?: number): string {
+    return JSON.stringify({
+      timestamp: new Date(timestampMs).toISOString(),
+      model: { id: 'claude-opus-4' },
+      rate_limits: {
+        five_hour: { used_percentage: usedPct, resets_at_iso: LATER_SESSION_RESET },
+        ...(weeklyUsedPct !== undefined
+          ? {
+              seven_day: {
+                used_percentage: weeklyUsedPct,
+                resets_at_iso: new Date(R).toISOString(),
+              },
+            }
+          : {}),
+      },
+    });
+  }
+
+  const CODEX_SAMPLE: SourceCandidate = {
+    sourceTier: 'codex_status_snapshot',
+    producedAtMs: T0,
+    scope: { provider: 'openai', agent: 'codex' },
+    session: { usedPct: 55 },
+  };
+
+  function controlledProbe() {
+    let calls = 0;
+    let pending: ((value: readonly SourceCandidate[]) => void) | undefined;
+    let holdNext = false;
+    return {
+      run(): Promise<readonly SourceCandidate[]> {
+        calls += 1;
+        if (!holdNext) return Promise.resolve([CODEX_SAMPLE]);
+        holdNext = false;
+        return new Promise((resolve) => {
+          pending = resolve;
+        });
+      },
+      holdNextCall(): void {
+        holdNext = true;
+      },
+      resolvePending(): void {
+        const resolve = pending;
+        pending = undefined;
+        assert.ok(resolve, 'expected a probe in flight');
+        resolve([CODEX_SAMPLE]);
+      },
+      get calls(): number {
+        return calls;
+      },
+    };
+  }
+
+  async function carriedWeeklyPipeline(probe?: ReturnType<typeof controlledProbe>) {
+    const clock = fakeClock(T0);
+    const file = { body: carriedWeeklyBody(T0, 10, 30) };
+    const p = realPipeline(clock, file, [], probe);
+    await settle();
+    assert.equal(p.card().freshness, 'fresh');
+    assert.equal(p.card().weekly.usedPct, 30);
+    const carriedAt = R - 80 * SECOND;
+    file.body = carriedWeeklyBody(carriedAt, 11);
+    await p.readAt(carriedAt);
+    assert.equal(p.card().freshness, 'stale');
+    assert.equal(p.card().weekly.usedPct, 30);
+    assert.equal(p.emittedAnchor(), T0);
+    return { clock, file, p };
+  }
+
+  // One refresh whose gate step runs at stepAt and whose later stages run at
+  // transformAt, as when the wall clock is adjusted in between.
+  async function refreshAcrossClockStep(
+    pipeline: Awaited<ReturnType<typeof carriedWeeklyPipeline>>,
+    stepAt: number,
+    transformAt: number,
+    body: string,
+  ): Promise<void> {
+    const { clock, file, p } = pipeline;
+    clock.set(stepAt);
+    file.body = body;
+    p.betweenStages(() => clock.set(transformAt));
+    const before = p.posts.length;
+    await p.loop.refresh('poll');
+    await settle();
+    assert.equal(p.posts.length, before + 1);
+    assert.equal(clock.now().getTime(), transformAt);
+  }
+
+  test('A clock stepped back between the gate and the pass never shows an old held window fresh', async () => {
+    const pipeline = await carriedWeeklyPipeline();
+    const { p } = pipeline;
+    const stepAt = R + 2 * SECOND;
+    await refreshAcrossClockStep(pipeline, stepAt, R - 58 * SECOND, carriedWeeklyBody(stepAt, 12));
+    const card = p.card();
+    assert.equal(card.weekly.usedPct, 30, 'the window has not reset at the corrected time');
+    assert.equal(card.freshness, 'stale');
+    assert.equal(card.session.state, 'stale');
+    assert.equal(card.weekly.state, 'stale');
+    assert.equal(p.emittedAnchor(), T0);
+
+    const nextAt = R - 43 * SECOND;
+    pipeline.file.body = carriedWeeklyBody(nextAt, 13);
+    await p.readAt(nextAt);
+    assert.equal(p.card().weekly.usedPct, 30);
+    assert.equal(p.card().freshness, 'stale');
+    assert.equal(p.emittedAnchor(), T0);
+    p.loop.dispose();
+  });
+
+  test('A clock stepped forward past the reset between the gate and the pass hides the window and drops its evidence together', async () => {
+    const pipeline = await carriedWeeklyPipeline();
+    const { p } = pipeline;
+    const stepAt = R - 5 * SECOND;
+    await refreshAcrossClockStep(pipeline, stepAt, R + 10 * SECOND, carriedWeeklyBody(stepAt, 12));
+    const card = p.card();
+    assert.equal(card.weekly.usedPct, undefined);
+    assert.equal(card.session.usedPct, 12);
+    assert.equal(card.freshness, 'fresh');
+    assert.equal(card.session.state, 'fresh');
+    assert.equal(p.emittedAnchor(), stepAt);
+    p.loop.dispose();
+  });
+
+  test('Absent snapshots after a backward clock step never show the held window fresh', async () => {
+    for (const ending of ['next sample', 'absence beyond the grace'] as const) {
+      const pipeline = await carriedWeeklyPipeline();
+      const { file, p } = pipeline;
+      const stepAt = R + 2 * SECOND;
+      const correctedAt = R - 58 * SECOND;
+      await refreshAcrossClockStep(pipeline, stepAt, correctedAt, carriedWeeklyBody(stepAt, 12));
+      let lastShown = p.emittedAnchor();
+
+      file.body = '';
+      for (const offsetSeconds of [15, 30, 45, 60, 75]) {
+        const at = correctedAt + offsetSeconds * SECOND;
+        const label = `${ending}: absent +${offsetSeconds}s`;
+        await p.readAt(at);
+        const card = p.card();
+        const anchor = p.emittedAnchor();
+        assert.equal(card.session.usedPct, 12, label);
+        if (at <= R) {
+          assert.equal(card.weekly.usedPct, 30, label);
+        } else {
+          assert.equal(card.weekly.usedPct, undefined, label);
+        }
+        assert.notEqual(card.freshness, 'fresh', label);
+        assert.equal(card.freshness, 'stale', label);
+        assert.ok(
+          anchor !== undefined && lastShown !== undefined && anchor <= lastShown,
+          `${label}: re-emitted anchor ${anchor} is newer than ${lastShown}`,
+        );
+        lastShown = anchor;
+      }
+
+      if (ending === 'next sample') {
+        const sampleAt = correctedAt + 90 * SECOND;
+        file.body = carriedWeeklyBody(sampleAt, 13);
+        await p.readAt(sampleAt);
+        assert.equal(p.card().weekly.usedPct, undefined, ending);
+        assert.equal(p.card().freshness, 'fresh', ending);
+        assert.equal(p.emittedAnchor(), sampleAt, ending);
+      } else {
+        await p.readAt(correctedAt + 105 * SECOND);
+        const anchor = p.emittedAnchor();
+        assert.ok(['stale', 'degraded'].includes(p.card().freshness), ending);
+        assert.ok(
+          anchor !== undefined && lastShown !== undefined && anchor <= lastShown,
+          `${ending}: re-emitted anchor ${anchor} is newer than ${lastShown}`,
+        );
+      }
+      p.loop.dispose();
+    }
+  });
+
+  test('The reset instant and the instant after it decide visibility and evidence together', async () => {
+    const stepAt = R - 10 * SECOND;
+
+    const atReset = await carriedWeeklyPipeline();
+    await refreshAcrossClockStep(atReset, stepAt, R, carriedWeeklyBody(stepAt, 12));
+    assert.equal(atReset.p.card().weekly.usedPct, 30);
+    assert.equal(atReset.p.card().freshness, 'stale');
+    assert.equal(atReset.p.emittedAnchor(), T0);
+    atReset.p.loop.dispose();
+
+    const afterReset = await carriedWeeklyPipeline();
+    await refreshAcrossClockStep(afterReset, stepAt, R + 1, carriedWeeklyBody(stepAt, 12));
+    assert.equal(afterReset.p.card().weekly.usedPct, undefined);
+    assert.equal(afterReset.p.card().freshness, 'fresh');
+    assert.equal(afterReset.p.emittedAnchor(), stepAt);
+    afterReset.p.loop.dispose();
+  });
+
+  test('A clock change while the Codex probe is in flight keeps Claude visibility and evidence in step', async () => {
+    for (const [direction, stepAt, transformAt] of [
+      ['backward', R + 2 * SECOND, R - 58 * SECOND],
+      ['forward', R - 5 * SECOND, R + 10 * SECOND],
+    ] as const) {
+      const probe = controlledProbe();
+      const pipeline = await carriedWeeklyPipeline(probe);
+      const { clock, file, p } = pipeline;
+      assert.equal(probe.calls, 2, `${direction}: startup and carried-sample probes`);
+
+      clock.set(stepAt);
+      file.body = carriedWeeklyBody(stepAt, 12);
+      probe.holdNextCall();
+      const before = p.posts.length;
+      const refreshed = p.loop.refresh('poll');
+      await settle();
+      await settle();
+      assert.equal(probe.calls, 3, `${direction}: the probe is in flight`);
+      assert.equal(p.posts.length, before, `${direction}: nothing posted before the probe`);
+      clock.set(transformAt);
+      probe.resolvePending();
+      await refreshed;
+      await settle();
+      assert.equal(p.posts.length, before + 1, direction);
+      assert.equal(p.contexts.at(-1)?.evaluatedAtMs, transformAt, direction);
+      const transform = p.settles.at(-1);
+      assert.ok(transform, direction);
+      const codexIn = transform.merged.filter((c) => c.scope.agent === 'codex');
+      assert.equal(codexIn.length, 1, `${direction}: the probe result reaches the transform`);
+      assert.deepEqual(
+        transform.settled.filter((c) => c.scope.agent === 'codex'),
+        codexIn,
+        `${direction}: probe candidates pass through untouched`,
+      );
+
+      const card = p.card();
+      if (direction === 'backward') {
+        assert.equal(card.weekly.usedPct, 30, direction);
+        assert.equal(card.freshness, 'stale', direction);
+        assert.equal(p.emittedAnchor(), T0, direction);
+      } else {
+        assert.equal(card.weekly.usedPct, undefined, direction);
+        assert.equal(card.freshness, 'fresh', direction);
+        assert.equal(p.emittedAnchor(), stepAt, direction);
+      }
+
+      const nextAt = transformAt + 15 * SECOND;
+      file.body = carriedWeeklyBody(nextAt, 13);
+      await p.readAt(nextAt);
+      assert.equal(probe.calls, 3, `${direction}: the probe cadence is unchanged`);
+      p.loop.dispose();
+    }
+  });
+
+  test('A window that applies again after a backward clock correction counts its original evidence again', async () => {
+    for (const next of ['value-bearing', 'absent'] as const) {
+      const pipeline = await carriedWeeklyPipeline();
+      const { file, p } = pipeline;
+      const pastReset = R + 30 * SECOND;
+      file.body = carriedWeeklyBody(pastReset, 12);
+      await p.readAt(pastReset);
+      assert.equal(p.card().weekly.usedPct, undefined, `${next}: hidden after the reset`);
+      assert.equal(p.card().freshness, 'fresh', `${next}: hidden after the reset`);
+      const lastShown = p.emittedAnchor();
+
+      const correctedAt = R - 30 * SECOND;
+      file.body = next === 'value-bearing' ? carriedWeeklyBody(correctedAt, 13) : '';
+      await p.readAt(correctedAt);
+      const anchor = p.emittedAnchor();
+      assert.equal(p.card().weekly.usedPct, 30, `${next}: shown again`);
+      assert.equal(p.card().freshness, 'stale', `${next}: shown again`);
+      assert.equal(anchor, T0, `${next}: the original weekly evidence counts`);
+      assert.ok(
+        anchor !== undefined && lastShown !== undefined && anchor <= lastShown,
+        `${next}: never newer than the last shown`,
+      );
+      p.loop.dispose();
+    }
   });
 });

@@ -46,6 +46,7 @@ export interface RefreshTransformContext {
   readonly trigger: RefreshTrigger;
   readonly probeAttempted: boolean;
   readonly manualProbeRefresh: boolean;
+  readonly evaluatedAtMs: number;
 }
 
 // Minimal structural watcher contract — chokidar v4's FSWatcher satisfies it.
@@ -281,10 +282,12 @@ export function createNativeStatusRefreshLoop(
     let transformed = merged;
     if (options.transformCandidates !== undefined) {
       try {
+        const evaluatedAtMs = now().getTime();
         transformed = options.transformCandidates(merged, {
           trigger,
           probeAttempted: willProbe,
           manualProbeRefresh: trigger === 'manual' && willProbe,
+          evaluatedAtMs,
         });
       } catch {
         transformed = merged;

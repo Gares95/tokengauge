@@ -407,9 +407,13 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
       // The single stabilization pass runs LAST (reset-expiry +
       // deterministic reason arbitration) so the final per-card state is decided
       // once, after every gate. Also in-memory only — no spawn, no log read.
+      // One instant for evidence and visibility, or a clock step could show stale values as fresh.
       transformCandidates: (merged, context) =>
         stabilizationPass.step(
-          retentionGate.step(merged, { resetRetainedProbeState: context.manualProbeRefresh }),
+          retentionGate.step(stabilityGate.settle(merged, context.evaluatedAtMs), {
+            resetRetainedProbeState: context.manualProbeRefresh,
+          }),
+          context.evaluatedAtMs,
         ),
       pollIntervalSeconds: ((): number => {
         // Mirrors the manifest default (15); the loop additionally clamps to
