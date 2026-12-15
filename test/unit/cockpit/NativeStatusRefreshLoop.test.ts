@@ -23,6 +23,7 @@ import {
   buildGaugeCardViewModels,
   type GaugeCardViewModel,
 } from '../../../src/cockpit/GaugeCardViewModel';
+import { gatherNativeCockpitCandidates } from '../../../src/cockpit/gatherNativeCockpitCandidates';
 import {
   type CockpitWatcherLike,
   createNativeStatusRefreshLoop,
@@ -31,6 +32,11 @@ import {
 } from '../../../src/cockpit/NativeStatusRefreshLoop';
 import type { CockpitFieldReason } from '../../../src/core/cockpit/CockpitState';
 import type { SourceCandidate } from '../../../src/core/cockpit/SourcePriorityResolver';
+import {
+  classifyWriterFreshness,
+  parseWriterTimestamp,
+} from '../../../src/core/cockpit/writerTimestampFreshness';
+import { IdHasher } from '../../../src/security/IdHasher';
 
 const EXACT_PATH = '/home/u/.claude/tokengauge-status.json';
 
@@ -884,6 +890,7 @@ suite('NativeStatusRefreshLoop — per-tick transformCandidates seam', () => {
       trigger: 'manual',
       probeAttempted: true,
       manualProbeRefresh: true,
+      evaluatedAtMs: 1_700_000_000_000,
     });
 
     contexts.length = 0;
@@ -894,6 +901,7 @@ suite('NativeStatusRefreshLoop — per-tick transformCandidates seam', () => {
       trigger: 'poll',
       probeAttempted: false,
       manualProbeRefresh: false,
+      evaluatedAtMs: 1_700_000_005_000,
     });
     loop.dispose();
   });
@@ -1836,5 +1844,857 @@ suite('NativeStatusRefreshLoop — stabilization pass (expiry + no-flap)', () =>
     }
     assert.equal(states.size, 1, 'manual refresh with no new sample → no reason/freshness cycling');
     loop.dispose();
+  });
+});
+
+// Regression: a settings change disposes the old loop and builds a new one that
+// posts to the SAME cockpit provider + status bar. A refresh that was already
+// awaiting gather or a (multi-second) Codex probe when dispose() ran must NOT
+// post afterwards — otherwise the old configuration's result (e.g. a live Codex
+// gauge after the probe was disabled, or a card the user just hid) overwrites
+// the new loop's correct state until its next poll.
+suite('NativeStatusRefreshLoop — no post after dispose', () => {
+  function deferred<T>() {
+    let resolveFn: (value: T) => void = () => {};
+    const promise = new Promise<T>((r) => {
+      resolveFn = r;
+    });
+    return { promise, resolve: resolveFn };
+  }
+
+  test('A probe in flight when the loop is disposed never posts its result', async () => {
+    const timers = fakeTimers();
+    const probe = deferred<readonly SourceCandidate[]>();
+    let probeCalls = 0;
+    const posts: unknown[] = [];
+    const loop = createNativeStatusRefreshLoop(
+      baseOptions({
+        snapshotPaths: [],
+        probeEnabled: true,
+        runProbe: () => {
+          probeCalls += 1;
+          return probe.promise;
+        },
+        post: (vms: unknown) => posts.push(vms),
+        setIntervalFn: timers.setIntervalFn,
+        clearIntervalFn: timers.clearIntervalFn,
+      }),
+    );
+    await settle();
+    assert.equal(probeCalls, 1, 'startup refresh is awaiting the probe');
+    assert.equal(posts.length, 0);
+
+    loop.dispose();
+    probe.resolve([
+      {
+        sourceTier: 'codex_status_snapshot',
+        producedAtMs: Date.now(),
+        scope: { provider: 'openai', agent: 'codex' },
+        session: { usedPct: 55 },
+      },
+    ]);
+    await settle();
+    await settle();
+    assert.equal(posts.length, 0, 'a disposed loop must not overwrite the newer loop state');
+  });
+
+  test('A gather in flight when the loop is disposed never posts or probes', async () => {
+    const timers = fakeTimers();
+    const gather = deferred<readonly SourceCandidate[]>();
+    let probeCalls = 0;
+    const posts: unknown[] = [];
+    const loop = createNativeStatusRefreshLoop(
+      baseOptions({
+        snapshotPaths: [],
+        probeEnabled: true,
+        gatherCandidates: () => gather.promise,
+        runProbe: async () => {
+          probeCalls += 1;
+          return [];
+        },
+        post: (vms: unknown) => posts.push(vms),
+        setIntervalFn: timers.setIntervalFn,
+        clearIntervalFn: timers.clearIntervalFn,
+      }),
+    );
+    await settle();
+    loop.dispose();
+    gather.resolve([claudeCandidate()]);
+    await settle();
+    await settle();
+    assert.equal(probeCalls, 0, 'no Codex spawn after dispose');
+    assert.equal(posts.length, 0, 'no post after dispose');
+  });
+});
+
+// The idle-staleness, lagging-writer, unknown-freshness, clock-skew, rebuild and
+// reload guarantees hold only if they hold through the actual poll loop, the
+// stability gate and the stabilization pass, so these tests drive the real
+// pipeline over an in-memory snapshot file and an injected clock.
+suite('NativeStatusRefreshLoop — writer-anchored freshness through the real pipeline', () => {
+  const T0 = Date.parse('2026-06-11T12:00:00.000Z');
+  const SECOND = 1000;
+  const MINUTE = 60 * SECOND;
+  const POLL_MS = 15 * SECOND;
+  const SKEWED_TS = T0 + 10 * MINUTE;
+  const RESETS_AT = new Date(T0 + 5 * 60 * MINUTE).toISOString();
+  const S1 = '1111111111111111';
+  const S2 = '2222222222222222';
+
+  type FreshnessClass = 'fresh' | 'stale' | 'unknown';
+
+  function snapshotBody(over: {
+    timestampMs?: number;
+    usedPct: number;
+    sessionIdHash?: string;
+    sevenDay?: { usedPct: number; resetsAtIso: string };
+  }): string {
+    return JSON.stringify({
+      ...(over.timestampMs !== undefined
+        ? { timestamp: new Date(over.timestampMs).toISOString() }
+        : {}),
+      model: { id: 'claude-opus-4' },
+      ...(over.sessionIdHash !== undefined ? { session_id_hash: over.sessionIdHash } : {}),
+      rate_limits: {
+        five_hour: { used_percentage: over.usedPct, resets_at_iso: RESETS_AT },
+        ...(over.sevenDay !== undefined
+          ? {
+              seven_day: {
+                used_percentage: over.sevenDay.usedPct,
+                resets_at_iso: over.sevenDay.resetsAtIso,
+              },
+            }
+          : {}),
+      },
+    });
+  }
+
+  function realPipeline(
+    clock: ReturnType<typeof fakeClock>,
+    file: { body: string },
+    posts: GaugeCardViewModel[][] = [],
+    probe?: { run(): Promise<readonly SourceCandidate[]> },
+  ) {
+    const timers = fakeTimers();
+    const hasher = new IdHasher('test-salt-0123456789');
+    const gate = createClaudeSnapshotStabilityGate({ now: clock.now });
+    const pass = createCockpitStabilizationPass({ now: clock.now });
+    const emitted: (SourceCandidate | undefined)[] = [];
+    const contexts: RefreshTransformContext[] = [];
+    const settles: { merged: readonly SourceCandidate[]; settled: SourceCandidate[] }[] = [];
+    let afterGateStep: (() => void) | undefined;
+    const loop = createNativeStatusRefreshLoop(
+      baseOptions({
+        snapshotPaths: [EXACT_PATH],
+        configuredAgents: ['claude-code'],
+        now: clock.now,
+        setIntervalFn: timers.setIntervalFn,
+        clearIntervalFn: timers.clearIntervalFn,
+        statFile: async () => ({ isDirectory: () => false }),
+        watcherFactory: (): CockpitWatcherLike => new FakeWatcher(),
+        gatherCandidates: async (): Promise<readonly SourceCandidate[]> => {
+          const out = gate.step(
+            gatherNativeCockpitCandidates({
+              statuslineSnapshotPath: EXACT_PATH,
+              statsCachePath: '/home/u/.claude/stats-cache.json',
+              hasher,
+              now: clock.now,
+              readFile: (path: string): string => {
+                if (path === EXACT_PATH) return file.body;
+                throw new Error('ENOENT');
+              },
+              readStatsCache: () => [],
+              codexProbeEnabled: false,
+              codexVisible: false,
+            }),
+          );
+          const between = afterGateStep;
+          afterGateStep = undefined;
+          between?.();
+          return out;
+        },
+        ...(probe !== undefined ? { probeEnabled: true, runProbe: () => probe.run() } : {}),
+        transformCandidates: (
+          merged: readonly SourceCandidate[],
+          context: RefreshTransformContext,
+        ): readonly SourceCandidate[] => {
+          contexts.push(context);
+          const settled = gate.settle(merged, context.evaluatedAtMs);
+          settles.push({ merged, settled });
+          emitted.push(
+            settled.find(
+              (c) => c.scope.agent === 'claude-code' && c.sourceTier === 'statusline_snapshot',
+            ),
+          );
+          return pass.step(settled, context.evaluatedAtMs);
+        },
+        buildViewModels: buildGaugeCardViewModels,
+        post: (vms: GaugeCardViewModel[]): void => {
+          posts.push(vms);
+        },
+      }),
+    );
+
+    function card(): GaugeCardViewModel {
+      const claude = posts.at(-1)?.find((c) => c.agent === 'claude-code');
+      assert.ok(claude, 'expected a posted Claude card');
+      return claude;
+    }
+
+    function emittedAnchor(): number | undefined {
+      const latest = emitted.at(-1);
+      assert.ok(latest, 'expected an emitted Claude snapshot candidate');
+      return latest.producedAtMs;
+    }
+
+    return {
+      loop,
+      posts,
+      emitted,
+      contexts,
+      settles,
+      card,
+      emittedAnchor,
+      // Runs once, right after the next refresh's gate step returns.
+      betweenStages(fn: () => void): void {
+        afterGateStep = fn;
+      },
+      classify(): FreshnessClass {
+        const state = card().session.state;
+        if (emittedAnchor() === undefined) {
+          assert.equal(state, 'stale', 'unknown freshness is shown as last-known');
+          return 'unknown';
+        }
+        assert.ok(state === 'fresh' || state === 'stale', `unexpected state ${state}`);
+        return state;
+      },
+      async tick(): Promise<void> {
+        const before = posts.length;
+        clock.advance(POLL_MS);
+        timers.tick();
+        await settle();
+        assert.equal(posts.length, before + 1, 'every poll tick posts');
+      },
+      async tickAt(ms: number): Promise<void> {
+        const before = posts.length;
+        clock.set(ms);
+        timers.tick();
+        await settle();
+        assert.equal(posts.length, before + 1, 'every poll tick posts');
+      },
+      async readAt(ms: number): Promise<void> {
+        clock.set(ms);
+        await loop.refresh('poll');
+        await settle();
+      },
+    };
+  }
+
+  test('An idle unchanged snapshot ages from its writer time and a confirming rewrite is fresh', async () => {
+    const clock = fakeClock(T0);
+    const file = { body: snapshotBody({ timestampMs: T0, usedPct: 42 }) };
+    const p = realPipeline(clock, file);
+    await settle();
+    assert.equal(p.card().session.state, 'fresh');
+
+    while (clock.now().getTime() < T0 + 4 * MINUTE + 45 * SECOND) {
+      await p.tick();
+      assert.equal(p.card().session.state, 'fresh', clock.now().toISOString());
+    }
+    await p.readAt(T0 + 4 * MINUTE + 59 * SECOND);
+    assert.equal(p.card().session.state, 'fresh', 'T0 + 4:59');
+    await p.tickAt(T0 + 5 * MINUTE);
+    assert.equal(p.card().session.state, 'fresh', 'T0 + 5:00');
+    await p.readAt(T0 + 5 * MINUTE + SECOND);
+    assert.equal(p.card().session.state, 'stale', 'T0 + 5:01');
+    await p.tickAt(T0 + 5 * MINUTE + 15 * SECOND);
+    assert.equal(p.card().session.state, 'stale', 'T0 + 5:15');
+    assert.equal(p.card().session.usedPct, 42);
+    for (const [i, candidate] of p.emitted.entries()) {
+      assert.equal(candidate?.producedAtMs, T0, `re-read ${i} keeps the writer time`);
+    }
+
+    const rewriteAt = T0 + 5 * MINUTE + 20 * SECOND;
+    file.body = snapshotBody({ timestampMs: rewriteAt, usedPct: 42 });
+    await p.tick();
+    assert.equal(p.card().session.state, 'fresh');
+    assert.equal(p.emittedAnchor(), rewriteAt);
+    p.loop.dispose();
+  });
+
+  test('A lagging lower writer never keeps a held value fresh', async () => {
+    const clock = fakeClock(T0);
+    const file = { body: snapshotBody({ timestampMs: T0, usedPct: 68, sessionIdHash: S1 }) };
+    const p = realPipeline(clock, file);
+    await settle();
+    assert.equal(p.card().session.state, 'fresh');
+
+    while (clock.now().getTime() < T0 + 10 * MINUTE) {
+      const writeAt = clock.now().getTime() + POLL_MS;
+      file.body = snapshotBody({ timestampMs: writeAt, usedPct: 65, sessionIdHash: S2 });
+      await p.tick();
+      const elapsed = clock.now().getTime() - T0;
+      const card = p.card();
+      assert.equal(card.session.usedPct, 68, `+${elapsed / SECOND}s`);
+      assert.notEqual(card.session.state, 'degraded', `+${elapsed / SECOND}s`);
+      assert.notEqual(card.freshness, 'degraded', `+${elapsed / SECOND}s`);
+      assert.equal(p.emittedAnchor(), T0, `+${elapsed / SECOND}s`);
+      const expected = elapsed <= 5 * MINUTE ? 'fresh' : 'stale';
+      assert.equal(card.session.state, expected, `+${elapsed / SECOND}s`);
+    }
+    assert.equal(clock.now().getTime(), T0 + 10 * MINUTE);
+    p.loop.dispose();
+  });
+
+  test('A snapshot without a timestamp stays unknown under repeated polling', async () => {
+    const clock = fakeClock(T0);
+    const p = realPipeline(clock, { body: snapshotBody({ usedPct: 42 }) });
+    await settle();
+    assert.equal(p.classify(), 'unknown');
+    for (let i = 0; i < 40; i += 1) {
+      await p.tick();
+      assert.equal(p.classify(), 'unknown', `tick ${i}`);
+      assert.equal(p.card().session.state, 'stale', `tick ${i}`);
+    }
+    p.loop.dispose();
+  });
+
+  test('A writer clock ahead reads unknown, then fresh, then stale under natural time progression', async () => {
+    const clock = fakeClock(T0);
+    const p = realPipeline(clock, { body: snapshotBody({ timestampMs: SKEWED_TS, usedPct: 42 }) });
+    await settle();
+    assert.equal(p.classify(), 'unknown');
+    let sawFresh = false;
+    let sawStale = false;
+    while (clock.now().getTime() < SKEWED_TS + 6 * MINUTE) {
+      await p.tick();
+      const nowMs = clock.now().getTime();
+      const label = new Date(nowMs).toISOString();
+      if (nowMs < SKEWED_TS - 5 * SECOND) {
+        assert.equal(p.classify(), 'unknown', label);
+      } else if (nowMs <= SKEWED_TS + 5 * MINUTE) {
+        assert.equal(p.classify(), 'fresh', label);
+        assert.equal(p.emittedAnchor(), SKEWED_TS, label);
+        sawFresh = true;
+      } else {
+        assert.equal(p.classify(), 'stale', label);
+        assert.equal(p.emittedAnchor(), SKEWED_TS, label);
+        sawStale = true;
+      }
+    }
+    assert.ok(sawFresh && sawStale, 'the run crossed every class');
+    p.loop.dispose();
+  });
+
+  test('A writer clock ahead crosses the tolerance and the limit at the exact instants', async () => {
+    const clock = fakeClock(T0);
+    const p = realPipeline(clock, { body: snapshotBody({ timestampMs: SKEWED_TS, usedPct: 42 }) });
+    await settle();
+    const expectations: Array<[number, FreshnessClass]> = [
+      [SKEWED_TS - 5001, 'unknown'],
+      [SKEWED_TS - 5000, 'fresh'],
+      [SKEWED_TS, 'fresh'],
+      [SKEWED_TS + 5 * MINUTE, 'fresh'],
+      [SKEWED_TS + 5 * MINUTE + 1, 'stale'],
+    ];
+    for (const [instant, expected] of expectations) {
+      await p.readAt(instant);
+      assert.equal(p.classify(), expected, `ts ${instant - SKEWED_TS} ms`);
+    }
+    p.loop.dispose();
+  });
+
+  test('Repeated reads at one instant always give the same class and anchor', async () => {
+    const cases: Array<{ timestampMs: number; instant: number }> = [
+      { timestampMs: SKEWED_TS, instant: SKEWED_TS - 5001 },
+      { timestampMs: SKEWED_TS, instant: SKEWED_TS },
+      { timestampMs: T0, instant: T0 + 6 * MINUTE },
+    ];
+    for (const { timestampMs, instant } of cases) {
+      const clock = fakeClock(instant);
+      const p = realPipeline(clock, { body: snapshotBody({ timestampMs, usedPct: 42 }) });
+      await settle();
+      const firstClass = p.classify();
+      const firstAnchor = p.emittedAnchor();
+      for (let i = 0; i < 10; i += 1) {
+        await p.loop.refresh('poll');
+        await settle();
+        assert.equal(p.classify(), firstClass, `read ${i} at ${instant}`);
+        assert.equal(p.emittedAnchor(), firstAnchor, `read ${i} at ${instant}`);
+      }
+      p.loop.dispose();
+    }
+  });
+
+  test('Reader clock corrections on a current sample follow the stateless rule', async () => {
+    const clock = fakeClock(T0);
+    const p = realPipeline(clock, { body: snapshotBody({ timestampMs: T0, usedPct: 42 }) });
+    await settle();
+    assert.equal(p.classify(), 'fresh');
+    await p.readAt(T0 - 6 * SECOND);
+    assert.equal(p.classify(), 'unknown', 'corrected back 6 s');
+    await p.readAt(T0 - 5 * SECOND);
+    assert.equal(p.classify(), 'fresh', 'corrected back 5 s');
+    await p.readAt(T0 + 60 * MINUTE);
+    assert.equal(p.classify(), 'stale', 'corrected forward 1 h');
+    assert.equal(p.emittedAnchor(), T0);
+    p.loop.dispose();
+  });
+
+  test('Reader clock corrections on a skewed sample never make it fresh without a new write', async () => {
+    const clock = fakeClock(T0);
+    const p = realPipeline(clock, { body: snapshotBody({ timestampMs: SKEWED_TS, usedPct: 42 }) });
+    await settle();
+    assert.equal(p.classify(), 'unknown');
+
+    await p.readAt(T0 + 10 * MINUTE);
+    assert.equal(p.classify(), 'fresh', 'corrected forward 10 min');
+    assert.equal(p.emittedAnchor(), SKEWED_TS);
+    await p.readAt(SKEWED_TS + 5 * MINUTE + 15 * SECOND);
+    assert.equal(p.classify(), 'stale', 'after ts + 5 min');
+
+    await p.readAt(SKEWED_TS + 5 * MINUTE + 15 * SECOND - 10 * MINUTE);
+    assert.equal(p.classify(), 'unknown', 'corrected back 10 min');
+    for (let i = 0; i < 4; i += 1) {
+      await p.tick();
+      assert.equal(p.classify(), 'unknown', `tick ${i} after the backward correction`);
+    }
+    p.loop.dispose();
+  });
+
+  test('Rebuilding the loop never posts a fresher class than before', async () => {
+    const cases: Array<{
+      name: string;
+      body: string;
+      rebuildAt: number;
+      expected: FreshnessClass;
+    }> = [
+      {
+        name: 'sample written at T0',
+        body: snapshotBody({ timestampMs: T0, usedPct: 42 }),
+        rebuildAt: T0 + 6 * MINUTE,
+        expected: 'stale',
+      },
+      {
+        name: 'no timestamp',
+        body: snapshotBody({ usedPct: 42 }),
+        rebuildAt: T0 + 6 * MINUTE,
+        expected: 'unknown',
+      },
+      {
+        name: 'writer clock ahead',
+        body: snapshotBody({ timestampMs: SKEWED_TS, usedPct: 42 }),
+        rebuildAt: SKEWED_TS - 10 * SECOND,
+        expected: 'unknown',
+      },
+    ];
+    for (const { name, body, rebuildAt, expected } of cases) {
+      const clock = fakeClock(T0);
+      const posts: GaugeCardViewModel[][] = [];
+      const first = realPipeline(clock, { body }, posts);
+      await settle();
+      await first.readAt(rebuildAt);
+      first.loop.dispose();
+
+      const postsBefore = posts.length;
+      const rebuilt = realPipeline(clock, { body }, posts);
+      await settle();
+      assert.equal(posts.length, postsBefore + 1, `${name}: the rebuilt loop posts at once`);
+      assert.notEqual(rebuilt.card().session.state, 'fresh', name);
+      assert.equal(rebuilt.classify(), expected, name);
+      rebuilt.loop.dispose();
+    }
+  });
+
+  test('An extension reload classifies exactly like the stateless rule', async () => {
+    const timestamps: Array<number | undefined> = [T0, undefined, SKEWED_TS];
+    const instants = [
+      T0 + 6 * MINUTE,
+      SKEWED_TS - 10 * SECOND,
+      SKEWED_TS - 5001,
+      SKEWED_TS - 5000,
+      SKEWED_TS + 5 * MINUTE,
+      SKEWED_TS + 5 * MINUTE + 1,
+    ];
+    for (const timestampMs of timestamps) {
+      const timestamp = timestampMs === undefined ? undefined : new Date(timestampMs).toISOString();
+      for (const instant of instants) {
+        const clock = fakeClock(instant);
+        const reloaded = realPipeline(clock, {
+          body: snapshotBody({
+            ...(timestampMs !== undefined ? { timestampMs } : {}),
+            usedPct: 42,
+          }),
+        });
+        await settle();
+        const expected = classifyWriterFreshness(parseWriterTimestamp(timestamp), instant);
+        assert.equal(reloaded.classify(), expected, `${timestamp ?? 'none'} read at ${instant}`);
+        reloaded.loop.dispose();
+      }
+    }
+  });
+
+  test('A superseded loop whose gather completes late never posts over the newer loop', async () => {
+    const clock = fakeClock(T0);
+    const posts: GaugeCardViewModel[][] = [];
+    let resolveStale: (value: readonly SourceCandidate[]) => void = () => {};
+    const staleGather = new Promise<readonly SourceCandidate[]>((r) => {
+      resolveStale = r;
+    });
+    const timers = fakeTimers();
+    const superseded = createNativeStatusRefreshLoop(
+      baseOptions({
+        configuredAgents: ['claude-code'],
+        now: clock.now,
+        setIntervalFn: timers.setIntervalFn,
+        clearIntervalFn: timers.clearIntervalFn,
+        statFile: async () => ({ isDirectory: () => false }),
+        watcherFactory: (): CockpitWatcherLike => new FakeWatcher(),
+        gatherCandidates: (): Promise<readonly SourceCandidate[]> => staleGather,
+        buildViewModels: buildGaugeCardViewModels,
+        post: (vms: GaugeCardViewModel[]): void => {
+          posts.push(vms);
+        },
+      }),
+    );
+    await settle();
+    assert.equal(posts.length, 0, 'the superseded gather is still pending');
+    superseded.dispose();
+
+    const current = realPipeline(
+      clock,
+      { body: snapshotBody({ timestampMs: T0, usedPct: 42 }) },
+      posts,
+    );
+    await settle();
+    const postCount = posts.length;
+    assert.equal(postCount, 1);
+    const currentPost = posts.at(-1);
+
+    resolveStale([claudeCandidate({ producedAtMs: T0, session: { usedPct: 99 } })]);
+    await settle();
+    await settle();
+    assert.equal(posts.length, postCount, 'the superseded loop never posts');
+    assert.equal(posts.at(-1), currentPost);
+    assert.equal(current.card().session.usedPct, 42);
+    current.loop.dispose();
+  });
+
+  test('A window Claude Code stops reporting no longer pins the card stale after it expires', async () => {
+    const weeklyResetMs = T0 + 20 * MINUTE;
+    const clock = fakeClock(T0);
+    const file = {
+      body: snapshotBody({
+        timestampMs: T0,
+        usedPct: 10,
+        sevenDay: { usedPct: 30, resetsAtIso: new Date(weeklyResetMs).toISOString() },
+      }),
+    };
+    const p = realPipeline(clock, file);
+    await settle();
+    assert.equal(p.card().freshness, 'fresh');
+    assert.equal(p.card().weekly.usedPct, 30);
+
+    for (let minute = 1; minute <= 40; minute += 1) {
+      const writeAt = T0 + minute * MINUTE;
+      file.body = snapshotBody({ timestampMs: writeAt, usedPct: 10 + minute });
+      await p.readAt(writeAt);
+      const label = `T0 + ${minute} min`;
+      const card = p.card();
+      assert.equal(card.session.usedPct, 10 + minute, label);
+      if (minute <= 5) {
+        assert.equal(card.freshness, 'fresh', label);
+        assert.equal(p.emittedAnchor(), T0, label);
+      } else if (writeAt <= weeklyResetMs) {
+        assert.equal(card.freshness, 'stale', label);
+        assert.equal(card.session.state, 'stale', label);
+        assert.equal(card.weekly.usedPct, 30, label);
+        assert.equal(p.emittedAnchor(), T0, label);
+      } else {
+        assert.equal(card.freshness, 'fresh', label);
+        assert.equal(card.session.state, 'fresh', label);
+        assert.equal(card.weekly.usedPct, undefined, label);
+        assert.equal(p.emittedAnchor(), writeAt, label);
+      }
+    }
+    p.loop.dispose();
+  });
+
+  // A weekly window reported once, three days before its reset, then carried
+  // beside session-only samples whose own 5h window stays current throughout.
+  const DAY = 24 * 60 * MINUTE;
+  const R = T0 + 3 * DAY;
+  const LATER_SESSION_RESET = new Date(R + 4 * 60 * MINUTE).toISOString();
+
+  function carriedWeeklyBody(timestampMs: number, usedPct: number, weeklyUsedPct?: number): string {
+    return JSON.stringify({
+      timestamp: new Date(timestampMs).toISOString(),
+      model: { id: 'claude-opus-4' },
+      rate_limits: {
+        five_hour: { used_percentage: usedPct, resets_at_iso: LATER_SESSION_RESET },
+        ...(weeklyUsedPct !== undefined
+          ? {
+              seven_day: {
+                used_percentage: weeklyUsedPct,
+                resets_at_iso: new Date(R).toISOString(),
+              },
+            }
+          : {}),
+      },
+    });
+  }
+
+  const CODEX_SAMPLE: SourceCandidate = {
+    sourceTier: 'codex_status_snapshot',
+    producedAtMs: T0,
+    scope: { provider: 'openai', agent: 'codex' },
+    session: { usedPct: 55 },
+  };
+
+  function controlledProbe() {
+    let calls = 0;
+    let pending: ((value: readonly SourceCandidate[]) => void) | undefined;
+    let holdNext = false;
+    return {
+      run(): Promise<readonly SourceCandidate[]> {
+        calls += 1;
+        if (!holdNext) return Promise.resolve([CODEX_SAMPLE]);
+        holdNext = false;
+        return new Promise((resolve) => {
+          pending = resolve;
+        });
+      },
+      holdNextCall(): void {
+        holdNext = true;
+      },
+      resolvePending(): void {
+        const resolve = pending;
+        pending = undefined;
+        assert.ok(resolve, 'expected a probe in flight');
+        resolve([CODEX_SAMPLE]);
+      },
+      get calls(): number {
+        return calls;
+      },
+    };
+  }
+
+  async function carriedWeeklyPipeline(probe?: ReturnType<typeof controlledProbe>) {
+    const clock = fakeClock(T0);
+    const file = { body: carriedWeeklyBody(T0, 10, 30) };
+    const p = realPipeline(clock, file, [], probe);
+    await settle();
+    assert.equal(p.card().freshness, 'fresh');
+    assert.equal(p.card().weekly.usedPct, 30);
+    const carriedAt = R - 80 * SECOND;
+    file.body = carriedWeeklyBody(carriedAt, 11);
+    await p.readAt(carriedAt);
+    assert.equal(p.card().freshness, 'stale');
+    assert.equal(p.card().weekly.usedPct, 30);
+    assert.equal(p.emittedAnchor(), T0);
+    return { clock, file, p };
+  }
+
+  // One refresh whose gate step runs at stepAt and whose later stages run at
+  // transformAt, as when the wall clock is adjusted in between.
+  async function refreshAcrossClockStep(
+    pipeline: Awaited<ReturnType<typeof carriedWeeklyPipeline>>,
+    stepAt: number,
+    transformAt: number,
+    body: string,
+  ): Promise<void> {
+    const { clock, file, p } = pipeline;
+    clock.set(stepAt);
+    file.body = body;
+    p.betweenStages(() => clock.set(transformAt));
+    const before = p.posts.length;
+    await p.loop.refresh('poll');
+    await settle();
+    assert.equal(p.posts.length, before + 1);
+    assert.equal(clock.now().getTime(), transformAt);
+  }
+
+  test('A clock stepped back between the gate and the pass never shows an old held window fresh', async () => {
+    const pipeline = await carriedWeeklyPipeline();
+    const { p } = pipeline;
+    const stepAt = R + 2 * SECOND;
+    await refreshAcrossClockStep(pipeline, stepAt, R - 58 * SECOND, carriedWeeklyBody(stepAt, 12));
+    const card = p.card();
+    assert.equal(card.weekly.usedPct, 30, 'the window has not reset at the corrected time');
+    assert.equal(card.freshness, 'stale');
+    assert.equal(card.session.state, 'stale');
+    assert.equal(card.weekly.state, 'stale');
+    assert.equal(p.emittedAnchor(), T0);
+
+    const nextAt = R - 43 * SECOND;
+    pipeline.file.body = carriedWeeklyBody(nextAt, 13);
+    await p.readAt(nextAt);
+    assert.equal(p.card().weekly.usedPct, 30);
+    assert.equal(p.card().freshness, 'stale');
+    assert.equal(p.emittedAnchor(), T0);
+    p.loop.dispose();
+  });
+
+  test('A clock stepped forward past the reset between the gate and the pass hides the window and drops its evidence together', async () => {
+    const pipeline = await carriedWeeklyPipeline();
+    const { p } = pipeline;
+    const stepAt = R - 5 * SECOND;
+    await refreshAcrossClockStep(pipeline, stepAt, R + 10 * SECOND, carriedWeeklyBody(stepAt, 12));
+    const card = p.card();
+    assert.equal(card.weekly.usedPct, undefined);
+    assert.equal(card.session.usedPct, 12);
+    assert.equal(card.freshness, 'fresh');
+    assert.equal(card.session.state, 'fresh');
+    assert.equal(p.emittedAnchor(), stepAt);
+    p.loop.dispose();
+  });
+
+  test('Absent snapshots after a backward clock step never show the held window fresh', async () => {
+    for (const ending of ['next sample', 'absence beyond the grace'] as const) {
+      const pipeline = await carriedWeeklyPipeline();
+      const { file, p } = pipeline;
+      const stepAt = R + 2 * SECOND;
+      const correctedAt = R - 58 * SECOND;
+      await refreshAcrossClockStep(pipeline, stepAt, correctedAt, carriedWeeklyBody(stepAt, 12));
+      let lastShown = p.emittedAnchor();
+
+      file.body = '';
+      for (const offsetSeconds of [15, 30, 45, 60, 75]) {
+        const at = correctedAt + offsetSeconds * SECOND;
+        const label = `${ending}: absent +${offsetSeconds}s`;
+        await p.readAt(at);
+        const card = p.card();
+        const anchor = p.emittedAnchor();
+        assert.equal(card.session.usedPct, 12, label);
+        if (at <= R) {
+          assert.equal(card.weekly.usedPct, 30, label);
+        } else {
+          assert.equal(card.weekly.usedPct, undefined, label);
+        }
+        assert.notEqual(card.freshness, 'fresh', label);
+        assert.equal(card.freshness, 'stale', label);
+        assert.ok(
+          anchor !== undefined && lastShown !== undefined && anchor <= lastShown,
+          `${label}: re-emitted anchor ${anchor} is newer than ${lastShown}`,
+        );
+        lastShown = anchor;
+      }
+
+      if (ending === 'next sample') {
+        const sampleAt = correctedAt + 90 * SECOND;
+        file.body = carriedWeeklyBody(sampleAt, 13);
+        await p.readAt(sampleAt);
+        assert.equal(p.card().weekly.usedPct, undefined, ending);
+        assert.equal(p.card().freshness, 'fresh', ending);
+        assert.equal(p.emittedAnchor(), sampleAt, ending);
+      } else {
+        await p.readAt(correctedAt + 105 * SECOND);
+        const anchor = p.emittedAnchor();
+        assert.ok(['stale', 'degraded'].includes(p.card().freshness), ending);
+        assert.ok(
+          anchor !== undefined && lastShown !== undefined && anchor <= lastShown,
+          `${ending}: re-emitted anchor ${anchor} is newer than ${lastShown}`,
+        );
+      }
+      p.loop.dispose();
+    }
+  });
+
+  test('The reset instant and the instant after it decide visibility and evidence together', async () => {
+    const stepAt = R - 10 * SECOND;
+
+    const atReset = await carriedWeeklyPipeline();
+    await refreshAcrossClockStep(atReset, stepAt, R, carriedWeeklyBody(stepAt, 12));
+    assert.equal(atReset.p.card().weekly.usedPct, 30);
+    assert.equal(atReset.p.card().freshness, 'stale');
+    assert.equal(atReset.p.emittedAnchor(), T0);
+    atReset.p.loop.dispose();
+
+    const afterReset = await carriedWeeklyPipeline();
+    await refreshAcrossClockStep(afterReset, stepAt, R + 1, carriedWeeklyBody(stepAt, 12));
+    assert.equal(afterReset.p.card().weekly.usedPct, undefined);
+    assert.equal(afterReset.p.card().freshness, 'fresh');
+    assert.equal(afterReset.p.emittedAnchor(), stepAt);
+    afterReset.p.loop.dispose();
+  });
+
+  test('A clock change while the Codex probe is in flight keeps Claude visibility and evidence in step', async () => {
+    for (const [direction, stepAt, transformAt] of [
+      ['backward', R + 2 * SECOND, R - 58 * SECOND],
+      ['forward', R - 5 * SECOND, R + 10 * SECOND],
+    ] as const) {
+      const probe = controlledProbe();
+      const pipeline = await carriedWeeklyPipeline(probe);
+      const { clock, file, p } = pipeline;
+      assert.equal(probe.calls, 2, `${direction}: startup and carried-sample probes`);
+
+      clock.set(stepAt);
+      file.body = carriedWeeklyBody(stepAt, 12);
+      probe.holdNextCall();
+      const before = p.posts.length;
+      const refreshed = p.loop.refresh('poll');
+      await settle();
+      await settle();
+      assert.equal(probe.calls, 3, `${direction}: the probe is in flight`);
+      assert.equal(p.posts.length, before, `${direction}: nothing posted before the probe`);
+      clock.set(transformAt);
+      probe.resolvePending();
+      await refreshed;
+      await settle();
+      assert.equal(p.posts.length, before + 1, direction);
+      assert.equal(p.contexts.at(-1)?.evaluatedAtMs, transformAt, direction);
+      const transform = p.settles.at(-1);
+      assert.ok(transform, direction);
+      const codexIn = transform.merged.filter((c) => c.scope.agent === 'codex');
+      assert.equal(codexIn.length, 1, `${direction}: the probe result reaches the transform`);
+      assert.deepEqual(
+        transform.settled.filter((c) => c.scope.agent === 'codex'),
+        codexIn,
+        `${direction}: probe candidates pass through untouched`,
+      );
+
+      const card = p.card();
+      if (direction === 'backward') {
+        assert.equal(card.weekly.usedPct, 30, direction);
+        assert.equal(card.freshness, 'stale', direction);
+        assert.equal(p.emittedAnchor(), T0, direction);
+      } else {
+        assert.equal(card.weekly.usedPct, undefined, direction);
+        assert.equal(card.freshness, 'fresh', direction);
+        assert.equal(p.emittedAnchor(), stepAt, direction);
+      }
+
+      const nextAt = transformAt + 15 * SECOND;
+      file.body = carriedWeeklyBody(nextAt, 13);
+      await p.readAt(nextAt);
+      assert.equal(probe.calls, 3, `${direction}: the probe cadence is unchanged`);
+      p.loop.dispose();
+    }
+  });
+
+  test('A window that applies again after a backward clock correction counts its original evidence again', async () => {
+    for (const next of ['value-bearing', 'absent'] as const) {
+      const pipeline = await carriedWeeklyPipeline();
+      const { file, p } = pipeline;
+      const pastReset = R + 30 * SECOND;
+      file.body = carriedWeeklyBody(pastReset, 12);
+      await p.readAt(pastReset);
+      assert.equal(p.card().weekly.usedPct, undefined, `${next}: hidden after the reset`);
+      assert.equal(p.card().freshness, 'fresh', `${next}: hidden after the reset`);
+      const lastShown = p.emittedAnchor();
+
+      const correctedAt = R - 30 * SECOND;
+      file.body = next === 'value-bearing' ? carriedWeeklyBody(correctedAt, 13) : '';
+      await p.readAt(correctedAt);
+      const anchor = p.emittedAnchor();
+      assert.equal(p.card().weekly.usedPct, 30, `${next}: shown again`);
+      assert.equal(p.card().freshness, 'stale', `${next}: shown again`);
+      assert.equal(anchor, T0, `${next}: the original weekly evidence counts`);
+      assert.ok(
+        anchor !== undefined && lastShown !== undefined && anchor <= lastShown,
+        `${next}: never newer than the last shown`,
+      );
+      p.loop.dispose();
+    }
   });
 });

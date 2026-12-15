@@ -287,3 +287,50 @@ suite('CockpitStabilizationPass — deterministic reason priority + idempotent n
     assert.deepEqual(b, a, 'same input + same clock → identical output');
   });
 });
+
+suite('CockpitStabilizationPass — explicit evaluation instant', () => {
+  const RESET = 1_700_000_000_000;
+  const RESETS_AT = new Date(RESET).toISOString();
+
+  function inputs(): SourceCandidate[] {
+    return [
+      claude({
+        usedPct: 40,
+        resetsAt: new Date(RESET + 4 * HOUR).toISOString(),
+        producedAtMs: RESET - HOUR,
+        weeklyUsedPct: 30,
+        weeklyResetsAt: RESETS_AT,
+      }),
+      codex({ usedPct: 55, resetsAt: RESETS_AT, producedAtMs: RESET - HOUR }),
+    ];
+  }
+
+  test('An explicit instant decides expiry regardless of the pass clock', () => {
+    for (const clockMs of [RESET - 24 * HOUR, RESET, RESET + 24 * HOUR]) {
+      const pass = createCockpitStabilizationPass({ now: () => new Date(clockMs) });
+      const label = `pass clock ${(clockMs - RESET) / HOUR} h from the reset`;
+
+      const atReset = pass.step(inputs(), RESET);
+      assert.equal(claudeOf(atReset)?.weekly?.usedPct, 30, label);
+      assert.equal(reasonOf(claudeOf(atReset)), undefined, label);
+      assert.equal(codexOf(atReset)?.session?.usedPct, 55, label);
+
+      const afterReset = pass.step(inputs(), RESET + 1);
+      assert.equal(claudeOf(afterReset)?.weekly, undefined, label);
+      assert.equal(claudeOf(afterReset)?.session?.usedPct, 40, label);
+      assert.equal(reasonOf(claudeOf(afterReset)), 'native_window_reset_pending', label);
+      assert.equal(codexOf(afterReset)?.session, undefined, label);
+      assert.equal(reasonOf(codexOf(afterReset)), 'native_window_reset_pending', label);
+    }
+  });
+
+  test('Without an instant the pass reads its own clock exactly as before', () => {
+    const clock = fakeClock(RESET);
+    const pass = createCockpitStabilizationPass({ now: clock.now });
+    assert.deepEqual(pass.step(inputs()), pass.step(inputs(), RESET));
+    assert.equal(claudeOf(pass.step(inputs()))?.weekly?.usedPct, 30);
+    clock.set(RESET + 1);
+    assert.deepEqual(pass.step(inputs()), pass.step(inputs(), RESET + 1));
+    assert.equal(claudeOf(pass.step(inputs()))?.weekly, undefined);
+  });
+});

@@ -9,7 +9,8 @@ import {
   readStatuslineSnapshotCandidate,
   type StatuslineSnapshotStatus,
 } from '../cockpit/readStatuslineSnapshot';
-import { FRESHNESS_LIMIT_MS, type SourceCandidate } from '../cockpit/SourcePriorityResolver';
+import type { SourceCandidate } from '../cockpit/SourcePriorityResolver';
+import { classifyWriterFreshness } from '../cockpit/writerTimestampFreshness';
 import type { NativeSourceDoctorFinding, NativeSourceDoctorProviderReport } from './types';
 
 export interface ClaudeNativeSourceDoctorInput {
@@ -33,17 +34,6 @@ function windowsOf(candidate: SourceCandidate | undefined): string {
   return windows.length > 0 ? windows.join(', ') : 'none';
 }
 
-function singleFileFreshness(
-  candidate: SourceCandidate | undefined,
-  nowMs: number,
-): 'fresh' | 'stale' | 'unknown' {
-  const capturedAtMs = candidate?.snapshotCapturedAtMs;
-  if (typeof capturedAtMs !== 'number' || !Number.isFinite(capturedAtMs)) return 'unknown';
-  const ageMs = nowMs - capturedAtMs;
-  if (!Number.isFinite(ageMs) || ageMs < 0) return 'unknown';
-  return ageMs <= FRESHNESS_LIMIT_MS ? 'fresh' : 'stale';
-}
-
 function singleFileFinding(
   status: StatuslineSnapshotStatus,
   candidate: SourceCandidate | undefined,
@@ -52,7 +42,7 @@ function singleFileFinding(
   const facts = [{ name: 'snapshot mode', value: 'single file' }];
   switch (status) {
     case 'statusline_snapshot_loaded': {
-      const freshness = singleFileFreshness(candidate, nowMs);
+      const freshness = classifyWriterFreshness(candidate?.snapshotCapturedAtMs, nowMs);
       const recognizedWindows = { name: 'recognized windows', value: windowsOf(candidate) };
       if (freshness === 'fresh') {
         return {
@@ -84,7 +74,21 @@ function singleFileFinding(
           'The configured snapshot parsed safely and exposes recognized limit windows, but TokenGauge could not establish whether the writer timestamp is current.',
         action:
           'Confirm the documented statusLine writer is producing snapshots with a valid timestamp before treating the card as live.',
-        facts: [...facts, recognizedWindows, { name: 'snapshot freshness', value: 'unknown' }],
+        facts: [
+          ...facts,
+          recognizedWindows,
+          { name: 'snapshot freshness', value: 'unknown' },
+          // The two causes need different fixes (a writer that stamps a valid
+          // timestamp versus a corrected clock), so the cause is reported as a
+          // closed set and the raw value never leaves the snapshot.
+          {
+            name: 'writer timestamp',
+            value:
+              candidate?.snapshotCapturedAtMs === undefined
+                ? 'missing or invalid'
+                : 'ahead of local clock',
+          },
+        ],
       };
     }
     case 'statusline_snapshot_missing':

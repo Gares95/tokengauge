@@ -23,6 +23,8 @@
 //  - VALUE selection is INDEPENDENT of workspace/session identity and capture
 //    time. Identity is ONLY collision metadata for the degraded label — never
 //    permission to lower the gauge.
+//  - Keeping the highest in-window value is a deliberate display policy,
+//    not a claim that the provider's reported usage cannot go down.
 //
 // Degraded label (decoupled from value): when live writer-interleave evidence
 // proves concurrent writers (see the multi-session rework section below), the card is degraded
@@ -102,6 +104,7 @@
 
 import type { CockpitFieldReason } from '../core/cockpit/CockpitState';
 import type { SourceCandidate } from '../core/cockpit/SourcePriorityResolver';
+import { isWindowExpired } from './CockpitStabilizationPass';
 
 // The sliding evidence window for writer-interleave collision
 // detection. Collision is ACTIVE iff at least two writer SWITCHES (the read key
@@ -171,6 +174,10 @@ export interface ClaudeSnapshotStabilityGate {
   // substituted (conservative held value) or degraded (collision). Resets on a
   // fresh gate instance — extension.ts builds one per loop lifetime.
   step(candidates: readonly SourceCandidate[]): SourceCandidate[];
+  // Re-anchor this refresh's Claude statusline value at the refresh's evaluation
+  // instant, the one the stabilization pass decides window expiry with. Only that
+  // candidate's producedAtMs changes; every other candidate passes through untouched.
+  settle(candidates: readonly SourceCandidate[], evaluatedAtMs: number): SourceCandidate[];
 }
 
 function isClaudeSnapshot(c: SourceCandidate): boolean {
@@ -199,6 +206,8 @@ interface MetricHold {
   resetMs: number | undefined;
   usedPct: number | undefined;
   leftPct: number | undefined;
+  // When the sample that last accepted or confirmed the value was written; undefined is unknown.
+  evidenceAtMs: number | undefined;
 }
 
 // Sentinel windowKey used when a metric carries no resetsAt — treated as the
@@ -232,9 +241,26 @@ export function createClaudeSnapshotStabilityGate(
   // usedPct/leftPct carry the conservative held numbers (never a lagging lower
   // reading). Used both for the emitted value and the after-valid injection.
   let heldCandidate: SourceCandidate | undefined;
+  // The incoming anchor of the observation behind heldCandidate, the anchor last
+  // settled for that observation, and whether this refresh's step folded it in.
+  let heldIncomingAnchorMs: number | undefined;
+  let lastSettledAnchorMs: number | undefined;
+  let foldedThisStep = false;
   const holds: Record<Metric, MetricHold> = {
-    session: { windowKey: SAME_WINDOW, resetMs: undefined, usedPct: undefined, leftPct: undefined },
-    weekly: { windowKey: SAME_WINDOW, resetMs: undefined, usedPct: undefined, leftPct: undefined },
+    session: {
+      windowKey: SAME_WINDOW,
+      resetMs: undefined,
+      usedPct: undefined,
+      leftPct: undefined,
+      evidenceAtMs: undefined,
+    },
+    weekly: {
+      windowKey: SAME_WINDOW,
+      resetMs: undefined,
+      usedPct: undefined,
+      leftPct: undefined,
+      evidenceAtMs: undefined,
+    },
   };
 
   // Collision tracking (degraded label ONLY; identity NEVER
@@ -295,6 +321,7 @@ export function createClaudeSnapshotStabilityGate(
   function reduceMetric(
     metric: Metric,
     window: { usedPct?: number; leftPct?: number; resetsAt?: string } | undefined,
+    incomingAnchorMs: number | undefined,
   ): { usedPct?: number; leftPct?: number; resetsAt?: string } | undefined {
     const hold = holds[metric];
     if (window === undefined || window.usedPct === undefined) {
@@ -334,6 +361,7 @@ export function createClaudeSnapshotStabilityGate(
       hold.resetMs = incomingResetMs;
       hold.usedPct = window.usedPct;
       hold.leftPct = window.leftPct;
+      hold.evidenceAtMs = incomingAnchorMs;
     } else {
       // Same window (equal reset / unparseable either side / first observation).
       // Accept higher usedPct; reject lower.
@@ -343,6 +371,7 @@ export function createClaudeSnapshotStabilityGate(
       }
       if (hold.usedPct === undefined || window.usedPct >= hold.usedPct) {
         hold.usedPct = window.usedPct;
+        hold.evidenceAtMs = incomingAnchorMs;
         // leftPct moves to the MIN (conservative — least remaining).
         if (window.leftPct !== undefined) {
           hold.leftPct =
@@ -361,17 +390,41 @@ export function createClaudeSnapshotStabilityGate(
     };
   }
 
-  // Build the emitted candidate from the incoming one with the conservative
-  // session/weekly values folded in. The incoming candidate supplies all other
-  // fields (cost/model/context/scope/identity) verbatim.
+  // The oldest of the given anchors and of the evidence of every held metric that
+  // counts; unknown when any of them is unknown.
+  function oldestEvidence(
+    anchors: readonly (number | undefined)[],
+    counts: (metric: Metric) => boolean,
+  ): number | undefined {
+    const all = [...anchors];
+    for (const metric of ['session', 'weekly'] as const) {
+      if (holds[metric].usedPct !== undefined && counts(metric)) {
+        all.push(holds[metric].evidenceAtMs);
+      }
+    }
+    return all.every((a): a is number => a !== undefined) ? Math.min(...all) : undefined;
+  }
+
+  // A held value is only as fresh as the accepted native sample that last
+  // supported it. A rejected lower or older-window sample does not confirm it, so
+  // restamping it with the incoming time would let a lagging writer keep an old
+  // maximum looking fresh indefinitely. The candidate takes the oldest time because
+  // the incoming model, context and cost share its one anchor, and unknown wins
+  // because a fold must never turn unknown evidence into known. Whether an expired
+  // held window stops counting is decided in settle, at the refresh's one evaluation
+  // instant, so it always matches what the stabilization pass shows; a re-emitted
+  // value is never newer than what was last shown.
   function withConservativeValues(incoming: SourceCandidate): {
     candidate: SourceCandidate;
   } {
-    const session = reduceMetric('session', incoming.session);
-    const weekly = reduceMetric('weekly', incoming.weekly);
+    const { producedAtMs: incomingAnchorMs, ...rest } = incoming;
+    const session = reduceMetric('session', incoming.session, incomingAnchorMs);
+    const weekly = reduceMetric('weekly', incoming.weekly, incomingAnchorMs);
+    const producedAtMs = oldestEvidence([incomingAnchorMs], () => true);
 
     const candidate: SourceCandidate = {
-      ...incoming,
+      ...rest,
+      ...(producedAtMs !== undefined ? { producedAtMs } : {}),
       ...(session !== undefined ? { session } : {}),
       ...(weekly !== undefined ? { weekly } : {}),
     };
@@ -391,6 +444,9 @@ export function createClaudeSnapshotStabilityGate(
     // Remember the conservative held candidate for after-valid injection.
     if (hasNativeValue(candidate)) {
       heldCandidate = candidate;
+      heldIncomingAnchorMs = incoming.producedAtMs;
+      lastSettledAnchorMs = candidate.producedAtMs;
+      foldedThisStep = true;
     }
 
     // Collision label (decoupled from value; writer tracking runs once per step).
@@ -456,6 +512,7 @@ export function createClaudeSnapshotStabilityGate(
   return {
     step(candidates: readonly SourceCandidate[]): SourceCandidate[] {
       const nowMs = deps.now().getTime();
+      foldedThisStep = false;
       // Writer-switch evidence is recorded ONCE per step, for every present
       // statusline candidate (valueless included), before any per-candidate
       // decision reads the collision state. Every step also PRUNES aged
@@ -541,6 +598,25 @@ export function createClaudeSnapshotStabilityGate(
       }
 
       return applyLabelLatch([...withoutClaudeBlockers, heldDegraded(false)], false);
+    },
+
+    settle(candidates: readonly SourceCandidate[], evaluatedAtMs: number): SourceCandidate[] {
+      const held = heldCandidate;
+      const index = candidates.findIndex((c) => isClaudeSnapshot(c) && hasNativeValue(c));
+      if (held === undefined || index === -1) {
+        return [...candidates];
+      }
+      // A re-emission also takes the anchor last settled for its observation, so
+      // another refresh never moves it forward.
+      const anchor = oldestEvidence(
+        foldedThisStep ? [heldIncomingAnchorMs] : [heldIncomingAnchorMs, lastSettledAnchorMs],
+        (metric) => !isWindowExpired(held[metric], evaluatedAtMs),
+      );
+      lastSettledAnchorMs = anchor;
+      const { producedAtMs: _provisional, ...rest } = candidates[index] as SourceCandidate;
+      const out = [...candidates];
+      out[index] = anchor !== undefined ? { ...rest, producedAtMs: anchor } : rest;
+      return out;
     },
   };
 }

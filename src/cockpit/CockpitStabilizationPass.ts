@@ -49,7 +49,7 @@ export interface CockpitStabilizationPass {
   // every value-bearing card's expired windows dropped + marked pending, and a
   // no-new-sample tick re-emitting the prior stabilized output verbatim. Non-
   // value, non-window candidates pass through in place.
-  step(candidates: readonly SourceCandidate[]): readonly SourceCandidate[];
+  step(candidates: readonly SourceCandidate[], evaluatedAtMs?: number): readonly SourceCandidate[];
 }
 
 function resetMsOf(window: { resetsAt?: string } | undefined): number | undefined {
@@ -62,7 +62,7 @@ function resetMsOf(window: { resetsAt?: string } | undefined): number | undefine
 // A window is EXPIRED when it carries a parseable resetsAt that is strictly before
 // `now`. An absent / unparseable resetsAt is NOT expired (conservative: we never
 // drop a value we cannot prove has reset).
-function isWindowExpired(
+export function isWindowExpired(
   window: { usedPct?: number; resetsAt?: string } | undefined,
   nowMs: number,
 ): boolean {
@@ -126,8 +126,11 @@ export function createCockpitStabilizationPass(
   const now = options.now ?? ((): Date => new Date());
 
   return {
-    step(candidates: readonly SourceCandidate[]): readonly SourceCandidate[] {
-      const nowMs = now().getTime();
+    step(
+      candidates: readonly SourceCandidate[],
+      evaluatedAtMs?: number,
+    ): readonly SourceCandidate[] {
+      const nowMs = evaluatedAtMs ?? now().getTime();
       // Expire reset windows on every value-bearing candidate. A
       // non-value candidate (a blocker / not-configured) is untouched.
       return candidates.map((c) => (isValueBearing(c) ? applyExpiry(c, nowMs) : c));

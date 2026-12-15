@@ -10,7 +10,9 @@
 import * as assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { buildGaugeCardViewModels } from '../../../../src/cockpit/GaugeCardViewModel';
 import { snapshotToCockpitCandidate } from '../../../../src/core/cockpit/ClaudeStatuslineCockpitSource';
+import { resolve } from '../../../../src/core/cockpit/SourcePriorityResolver';
 import { PrivacyViolationError } from '../../../../src/core/diagnostics/errors';
 import { IdHasher } from '../../../../src/security/IdHasher';
 import { findRepoRoot } from '../../../_helpers/repoRoot';
@@ -111,7 +113,8 @@ suite('ClaudeStatuslineCockpitSource: statusLine -> cockpit candidate', () => {
     assert.equal(candidate.model, 'claude-opus-4');
     assert.equal(candidate.scope.provider, 'anthropic');
     assert.equal(candidate.scope.agent, 'claude-code');
-    assert.equal(candidate.producedAtMs, now().getTime());
+    // The clean fixture carries no writer timestamp, so its freshness is unknown.
+    assert.equal(candidate.producedAtMs, undefined);
   });
 
   test('The single canonical sourceTier is statusline_snapshot — never native_visible', () => {
@@ -196,5 +199,162 @@ suite('ClaudeStatuslineCockpitSource: statusLine -> cockpit candidate', () => {
     assert.ok(!serialized.includes('/Users/'));
     assert.ok(!serialized.includes('/home/'));
     assert.ok(!serialized.includes('.git'));
+  });
+});
+
+// Regression: the card's freshness must follow the WRITER's capture time, not
+// the read time. Every poll re-reads the snapshot file, so stamping
+// producedAtMs with the read clock made a sample written hours ago (Claude Code
+// idle/closed, file left on disk) render as "fresh / high confidence" forever,
+// contradicting the documented ~5 minute staleness bound and the Source
+// Doctor's own stale verdict for the same file.
+suite('ClaudeStatuslineCockpitSource: freshness anchored to the writer timestamp', () => {
+  const NOW_MS = Date.parse('2026-06-11T12:00:00.000Z');
+  const fixedNow = (): Date => new Date(NOW_MS);
+
+  function snapshotWrittenAt(timestamp: string | undefined): Record<string, unknown> {
+    return {
+      ...(timestamp !== undefined ? { timestamp } : {}),
+      model: { id: 'claude-opus-4' },
+      rate_limits: {
+        five_hour: { used_percentage: 42, resets_at: Math.floor(NOW_MS / 1000) + 3600 },
+      },
+    };
+  }
+
+  test('A past writer timestamp becomes the candidate producedAtMs', () => {
+    const writtenAt = '2026-06-11T10:00:00.000Z';
+    const candidate = snapshotToCockpitCandidate(snapshotWrittenAt(writtenAt), {
+      hasher,
+      now: fixedNow,
+    });
+    assert.equal(candidate.snapshotCapturedAtMs, Date.parse(writtenAt));
+    assert.equal(candidate.producedAtMs, Date.parse(writtenAt));
+  });
+
+  test('A snapshot written 2h ago resolves stale (degraded), never fresh', () => {
+    const candidate = snapshotToCockpitCandidate(snapshotWrittenAt('2026-06-11T10:00:00.000Z'), {
+      hasher,
+      now: fixedNow,
+    });
+    const state = resolve([candidate], { now: fixedNow });
+    assert.equal(state.session.usedPct.available, true, 'value is still shown');
+    assert.equal(state.session.usedPct.value, 42);
+    assert.equal(state.session.usedPct.reason, 'native_status_stale');
+    assert.equal(state.session.usedPct.confidence, 'low');
+    const [card] = buildGaugeCardViewModels({
+      candidates: [candidate],
+      configuredAgents: ['claude-code'],
+      now: fixedNow,
+    });
+    assert.equal(card?.freshness, 'stale');
+    assert.equal(card?.session.state, 'stale');
+  });
+
+  test('A snapshot written within the freshness window stays fresh', () => {
+    const candidate = snapshotToCockpitCandidate(snapshotWrittenAt('2026-06-11T11:58:00.000Z'), {
+      hasher,
+      now: fixedNow,
+    });
+    const state = resolve([candidate], { now: fixedNow });
+    assert.equal(state.session.usedPct.reason, undefined);
+  });
+
+  function assertUnknownFreshness(candidate: ReturnType<typeof snapshotToCockpitCandidate>): void {
+    const state = resolve([candidate], { now: fixedNow });
+    assert.equal(state.session.usedPct.available, true, 'the value is still shown');
+    assert.equal(state.session.usedPct.value, 42);
+    assert.equal(state.session.usedPct.reason, 'native_status_stale');
+    assert.equal(state.session.usedPct.confidence, 'low');
+    assert.equal(state.session.usedPct.freshnessMs, undefined, 'no fabricated age');
+    const [card] = buildGaugeCardViewModels({
+      candidates: [candidate],
+      configuredAgents: ['claude-code'],
+      now: fixedNow,
+    });
+    assert.equal(card?.freshness, 'stale');
+    assert.equal(card?.session.state, 'stale');
+  }
+
+  test('A timestamp at most 5 s ahead anchors to the writer timestamp, not the read time', () => {
+    for (const writtenAtMs of [NOW_MS, NOW_MS + 5000]) {
+      const candidate = snapshotToCockpitCandidate(
+        snapshotWrittenAt(new Date(writtenAtMs).toISOString()),
+        { hasher, now: fixedNow },
+      );
+      assert.equal(candidate.producedAtMs, writtenAtMs);
+      assert.equal(candidate.snapshotCapturedAtMs, writtenAtMs);
+      const state = resolve([candidate], { now: fixedNow });
+      assert.equal(state.session.usedPct.value, 42);
+      assert.equal(state.session.usedPct.reason, undefined);
+    }
+  });
+
+  test('A timestamp more than 5 s ahead leaves freshness unknown and keeps the parsed capture time', () => {
+    for (const timestamp of [
+      new Date(NOW_MS + 5001).toISOString(),
+      new Date(NOW_MS + 6 * 60 * 60 * 1000).toISOString(),
+      '2099-01-01T00:00:00.000Z',
+    ]) {
+      const candidate = snapshotToCockpitCandidate(snapshotWrittenAt(timestamp), {
+        hasher,
+        now: fixedNow,
+      });
+      assert.equal('producedAtMs' in candidate, false, `${timestamp} must not anchor freshness`);
+      assert.equal(candidate.snapshotCapturedAtMs, Date.parse(timestamp));
+      assertUnknownFreshness(candidate);
+    }
+  });
+
+  test('A missing or unusable timestamp keeps the values but leaves freshness unknown', () => {
+    for (const timestamp of [
+      undefined,
+      'not-a-date',
+      '2026-06-11T12:00:00',
+      '2026-06-11',
+      '2026-02-30T00:00:00Z',
+      '2026-06-11T24:00:00Z',
+      '2026-06-11T12:00:00+0000',
+      '6/11/2026',
+    ]) {
+      const candidate = snapshotToCockpitCandidate(snapshotWrittenAt(timestamp), {
+        hasher,
+        now: fixedNow,
+      });
+      assert.equal(candidate.session?.usedPct, 42);
+      assert.equal('producedAtMs' in candidate, false, `${String(timestamp)} must not anchor`);
+      assert.equal('snapshotCapturedAtMs' in candidate, false);
+      assertUnknownFreshness(candidate);
+    }
+  });
+
+  test('Re-reading an unchanged snapshot never manufactures freshness', () => {
+    const tenMinutesEarlier = new Date(NOW_MS - 10 * 60 * 1000).toISOString();
+    for (const timestamp of [undefined, tenMinutesEarlier]) {
+      const snapshot = snapshotWrittenAt(timestamp);
+      for (let k = 0; k <= 40; k += 1) {
+        const readAt = (): Date => new Date(NOW_MS + k * 15_000);
+        const candidate = snapshotToCockpitCandidate(snapshot, { hasher, now: readAt });
+        const state = resolve([candidate], { now: readAt });
+        assert.equal(state.session.usedPct.value, 42);
+        assert.notEqual(
+          state.session.usedPct.reason,
+          undefined,
+          `poll ${k} of ${String(timestamp)} must not read fresh`,
+        );
+      }
+    }
+  });
+
+  test('Empty, overlong or non-string timestamps are rejected by the snapshot schema', () => {
+    for (const timestamp of ['', 'x'.repeat(65), 1781179200000]) {
+      const snapshot = { ...snapshotWrittenAt(undefined), timestamp };
+      assert.throws(() => snapshotToCockpitCandidate(snapshot, { hasher, now: fixedNow }));
+      const withoutTimestamp: Record<string, unknown> = { ...snapshot };
+      delete withoutTimestamp.timestamp;
+      const candidate = snapshotToCockpitCandidate(withoutTimestamp, { hasher, now: fixedNow });
+      assert.equal(candidate.session?.usedPct, 42);
+      assert.equal('producedAtMs' in candidate, false);
+    }
   });
 });

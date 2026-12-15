@@ -234,7 +234,7 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
 
     // A per-loop-lifetime stability gate sits between the
     // gatherer and the builder. It holds the last-accepted Claude statusLine
-    // value (monotonic by the writer's capture time) and degrades to
+    // value per reset window (never lowered without a newer reset) and degrades to
     // `snapshot_writer_collision` when competing sessions overwrite one shared
     // snapshot file — so the gauge never silently reverts/flaps. A fresh
     // instance is built here on every (re)build, resetting its memory on
@@ -407,9 +407,13 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
       // The single stabilization pass runs LAST (reset-expiry +
       // deterministic reason arbitration) so the final per-card state is decided
       // once, after every gate. Also in-memory only — no spawn, no log read.
+      // One instant for evidence and visibility, or a clock step could show stale values as fresh.
       transformCandidates: (merged, context) =>
         stabilizationPass.step(
-          retentionGate.step(merged, { resetRetainedProbeState: context.manualProbeRefresh }),
+          retentionGate.step(stabilityGate.settle(merged, context.evaluatedAtMs), {
+            resetRetainedProbeState: context.manualProbeRefresh,
+          }),
+          context.evaluatedAtMs,
         ),
       pollIntervalSeconds: ((): number => {
         // Mirrors the manifest default (15); the loop additionally clamps to

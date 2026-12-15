@@ -149,15 +149,19 @@ function mergeMetric(
 // SESSION-SPECIFIC fields — model, context, cost, and the identity hashes —
 // are intentionally OMITTED: with several live sessions they belong to no one
 // session, and the card must not present one session's values as the truth.
-function mergeActiveWriters(
-  candidates: readonly SourceCandidate[],
-  nowMs: number,
-): SourceCandidate {
+// The merge's freshness is that of its oldest contributing sample, and unknown
+// when any contributing sample's freshness is unknown: a merge is never fresher
+// than what it was built from.
+function mergeActiveWriters(candidates: readonly SourceCandidate[]): SourceCandidate {
   const session = mergeMetric(candidates, 'session');
   const weekly = mergeMetric(candidates, 'weekly');
+  const anchors = candidates.map((c) => c.producedAtMs);
+  const producedAtMs = anchors.every((a): a is number => a !== undefined)
+    ? Math.min(...anchors)
+    : undefined;
   return {
     sourceTier: 'statusline_snapshot',
-    producedAtMs: nowMs,
+    ...(producedAtMs !== undefined ? { producedAtMs } : {}),
     scope: { provider: 'anthropic', agent: 'claude-code' },
     confidence: 'high',
     ...(session !== undefined ? { session } : {}),
@@ -219,7 +223,7 @@ export function readSnapshotDirectoryCandidate(
 
   return {
     status: 'snapshot_dir_multi_writer',
-    candidate: mergeActiveWriters(parsed, nowMs),
+    candidate: mergeActiveWriters(parsed),
     activeWriters: parsed.length,
   };
 }

@@ -46,6 +46,7 @@ export interface RefreshTransformContext {
   readonly trigger: RefreshTrigger;
   readonly probeAttempted: boolean;
   readonly manualProbeRefresh: boolean;
+  readonly evaluatedAtMs: number;
 }
 
 // Minimal structural watcher contract — chokidar v4's FSWatcher satisfies it.
@@ -244,6 +245,9 @@ export function createNativeStatusRefreshLoop(
       recordDiagnostic('cockpit-refresh-failed');
       return;
     }
+    // Disposed while gathering (settings rebuild / deactivate): this loop's
+    // configuration is obsolete — never probe or post on its behalf.
+    if (disposed) return;
 
     let probeCandidates: readonly SourceCandidate[] = [];
     const willProbe = probeDue(trigger) && options.runProbe !== undefined;
@@ -265,6 +269,9 @@ export function createNativeStatusRefreshLoop(
         // is honest, not fabricated — so we still post below.
         probeCandidates = [];
       }
+      // Disposed while the probe was in flight: a newer loop now owns the
+      // shared cockpit/status-bar post target, so drop this stale result.
+      if (disposed) return;
     }
 
     const merged = probeCandidates.length > 0 ? [...candidates, ...probeCandidates] : candidates;
@@ -275,10 +282,12 @@ export function createNativeStatusRefreshLoop(
     let transformed = merged;
     if (options.transformCandidates !== undefined) {
       try {
+        const evaluatedAtMs = now().getTime();
         transformed = options.transformCandidates(merged, {
           trigger,
           probeAttempted: willProbe,
           manualProbeRefresh: trigger === 'manual' && willProbe,
+          evaluatedAtMs,
         });
       } catch {
         transformed = merged;

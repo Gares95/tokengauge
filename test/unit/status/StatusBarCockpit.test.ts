@@ -20,13 +20,21 @@
 //   - the command target is the cockpit focus, NOT the legacy dashboard.
 
 import * as assert from 'node:assert/strict';
-import type { GaugeCardViewModel } from '../../../src/cockpit/GaugeCardViewModel';
+import {
+  buildGaugeCardViewModels,
+  type GaugeCardViewModel,
+  type LimitWindowKind,
+  primaryLimitWindow,
+} from '../../../src/cockpit/GaugeCardViewModel';
+import type { SourceCandidate } from '../../../src/core/cockpit/SourcePriorityResolver';
 import {
   buildCockpitStatusTooltip,
   COCKPIT_STATUS_COMMAND,
   formatCockpitStatusBarText,
   NEUTRAL_STATUS_BAR_TEXT,
 } from '../../../src/status/StatusBarUsageItem';
+import { REASON_COPY } from '../../../src/webview-cockpit/AgentCard';
+import { badgeForState, cardVisualState } from '../../../src/webview-cockpit/cardVisualState';
 
 function claudeCard(overrides: Partial<GaugeCardViewModel> = {}): GaugeCardViewModel {
   return {
@@ -544,5 +552,229 @@ suite('StatusBar under writer collision', () => {
     // The glanceable text keeps the conservative value, marked last known.
     const text = formatCockpitStatusBarText(build('claude-fable-5'));
     assert.ok(/88% 5h \(last known\)/.test(text), `expected last-known text, got: ${text}`);
+  });
+});
+
+// The bar and the card must tell the same freshness story. The card shows any
+// non-fresh value with a meter as `Last known`, so the bar must mark a stale or
+// unknown-freshness value `(last known)` too, not only a degraded one. Every row
+// is built end to end from candidates through the real card builder.
+suite('StatusBar marks stale and unknown-freshness values as last known', () => {
+  const NOW_MS = Date.parse('2026-06-11T12:00:00.000Z');
+  const now = () => new Date(NOW_MS);
+  const SIX_MINUTES_MS = 6 * 60 * 1000;
+
+  function claudeCandidate(over: Partial<SourceCandidate> = {}): SourceCandidate {
+    return {
+      sourceTier: 'statusline_snapshot',
+      producedAtMs: NOW_MS,
+      scope: { provider: 'anthropic', agent: 'claude-code', model: 'claude-opus-4' },
+      confidence: 'high',
+      session: { usedPct: 42 },
+      model: 'claude-opus-4',
+      ...over,
+    };
+  }
+
+  // No producedAtMs key at all: the writer timestamp was missing or unusable.
+  function unknownFreshnessClaudeCandidate(over: Partial<SourceCandidate> = {}): SourceCandidate {
+    return {
+      sourceTier: 'statusline_snapshot',
+      scope: { provider: 'anthropic', agent: 'claude-code', model: 'claude-opus-4' },
+      confidence: 'high',
+      session: { usedPct: 42 },
+      model: 'claude-opus-4',
+      ...over,
+    };
+  }
+
+  function weeklyOnlyCodexCandidate(over: Partial<SourceCandidate> = {}): SourceCandidate {
+    return {
+      sourceTier: 'codex_status_snapshot',
+      producedAtMs: NOW_MS,
+      scope: { provider: 'openai', agent: 'codex' },
+      confidence: 'high',
+      weekly: { usedPct: 30, leftPct: 70 },
+      ...over,
+    };
+  }
+
+  function build(candidates: readonly SourceCandidate[]): GaugeCardViewModel[] {
+    const hasCodex = candidates.some((c) => c.scope.agent === 'codex');
+    return buildGaugeCardViewModels({
+      candidates,
+      configuredAgents: hasCodex ? ['claude-code', 'codex'] : ['claude-code'],
+      now,
+    });
+  }
+
+  function cardFor(cards: readonly GaugeCardViewModel[], agent: string): GaugeCardViewModel {
+    const card = cards.find((c) => c.agent === agent);
+    assert.ok(card, `expected a card for agent ${agent}`);
+    return card;
+  }
+
+  interface Row {
+    readonly name: string;
+    readonly candidates: readonly SourceCandidate[];
+    readonly agent: 'claude-code' | 'codex';
+    readonly text: string;
+    readonly badge: string;
+    readonly note: string | undefined;
+    readonly meter: LimitWindowKind;
+  }
+
+  const rows: readonly Row[] = [
+    {
+      name: 'fresh Claude',
+      candidates: [claudeCandidate()],
+      agent: 'claude-code',
+      text: 'TG: Claude 42% 5h',
+      badge: 'Live',
+      note: undefined,
+      meter: 'session',
+    },
+    {
+      name: 'stale Claude',
+      candidates: [claudeCandidate({ producedAtMs: NOW_MS - SIX_MINUTES_MS })],
+      agent: 'claude-code',
+      text: 'TG: Claude 42% 5h (last known)',
+      badge: 'Last known',
+      note: 'Stale · showing last-known',
+      meter: 'session',
+    },
+    {
+      name: 'unknown-freshness Claude',
+      candidates: [unknownFreshnessClaudeCandidate()],
+      agent: 'claude-code',
+      text: 'TG: Claude 42% 5h (last known)',
+      badge: 'Last known',
+      note: 'Stale · showing last-known',
+      meter: 'session',
+    },
+    {
+      name: 'degraded Claude',
+      candidates: [claudeCandidate({ unavailableReason: 'native_temporarily_unavailable' })],
+      agent: 'claude-code',
+      text: 'TG: Claude 42% 5h (last known)',
+      badge: 'Last known',
+      note: 'Temporarily unavailable · showing last-known',
+      meter: 'session',
+    },
+    {
+      name: 'retained weekly-only Codex, stale probe',
+      candidates: [
+        claudeCandidate(),
+        weeklyOnlyCodexCandidate({ unavailableReason: 'codex_probe_stale' }),
+      ],
+      agent: 'codex',
+      text: 'TG: Claude 42% 5h · Codex 30% weekly (last known)',
+      badge: 'Last known',
+      note: 'Stale · showing last-known',
+      meter: 'weekly',
+    },
+    {
+      name: 'retained weekly-only Codex, temporarily unavailable probe',
+      candidates: [
+        claudeCandidate(),
+        weeklyOnlyCodexCandidate({ unavailableReason: 'codex_probe_temporarily_unavailable' }),
+      ],
+      agent: 'codex',
+      text: 'TG: Claude 42% 5h · Codex 30% weekly (last known)',
+      badge: 'Last known',
+      note: 'Temporarily unavailable · showing last-known',
+      meter: 'weekly',
+    },
+    {
+      name: 'fresh weekly-only Codex',
+      candidates: [claudeCandidate(), weeklyOnlyCodexCandidate()],
+      agent: 'codex',
+      text: 'TG: Claude 42% 5h · Codex 30% weekly',
+      badge: 'Live',
+      note: undefined,
+      meter: 'weekly',
+    },
+  ];
+
+  test('Status bar and card agree on freshness in every state', () => {
+    for (const row of rows) {
+      const cards = build(row.candidates);
+      const card = cardFor(cards, row.agent);
+      assert.equal(formatCockpitStatusBarText(cards), row.text, `${row.name}: status bar text`);
+      assert.equal(
+        badgeForState(cardVisualState(card)).label,
+        row.badge,
+        `${row.name}: card badge`,
+      );
+      assert.equal(
+        card.reason === undefined ? undefined : REASON_COPY[card.reason],
+        row.note,
+        `${row.name}: card note`,
+      );
+      assert.equal(primaryLimitWindow(card)?.kind, row.meter, `${row.name}: primary meter`);
+    }
+  });
+
+  test('Meter selection is unchanged for a dual-window Claude value in every state', () => {
+    const dual = { session: { usedPct: 42 }, weekly: { usedPct: 70 } };
+    const states: ReadonlyArray<readonly [string, SourceCandidate, string]> = [
+      ['fresh', claudeCandidate(dual), 'TG: Claude 42% 5h'],
+      [
+        'stale',
+        claudeCandidate({ ...dual, producedAtMs: NOW_MS - SIX_MINUTES_MS }),
+        'TG: Claude 42% 5h (last known)',
+      ],
+      [
+        'unknown-freshness',
+        unknownFreshnessClaudeCandidate(dual),
+        'TG: Claude 42% 5h (last known)',
+      ],
+      [
+        'degraded',
+        claudeCandidate({ ...dual, unavailableReason: 'native_temporarily_unavailable' }),
+        'TG: Claude 42% 5h (last known)',
+      ],
+    ];
+    for (const [name, candidate, text] of states) {
+      const cards = build([candidate]);
+      assert.equal(primaryLimitWindow(cardFor(cards, 'claude-code'))?.kind, 'session', name);
+      assert.equal(formatCockpitStatusBarText(cards), text, name);
+    }
+  });
+
+  test('Tooltip marks a stale, unknown-freshness or retained window as last known', () => {
+    const lastKnown: ReadonlyArray<readonly [string, readonly SourceCandidate[], RegExp]> = [
+      [
+        'stale Claude',
+        [claudeCandidate({ producedAtMs: NOW_MS - SIX_MINUTES_MS })],
+        /^ {2}5-hour: 42% used.*\(last known\)$/m,
+      ],
+      [
+        'unknown-freshness Claude',
+        [unknownFreshnessClaudeCandidate()],
+        /^ {2}5-hour: 42% used.*\(last known\)$/m,
+      ],
+      [
+        'retained weekly-only Codex, stale probe',
+        [claudeCandidate(), weeklyOnlyCodexCandidate({ unavailableReason: 'codex_probe_stale' })],
+        /^ {2}Weekly: 30% used.*\(last known\)$/m,
+      ],
+      [
+        'retained weekly-only Codex, temporarily unavailable probe',
+        [
+          claudeCandidate(),
+          weeklyOnlyCodexCandidate({ unavailableReason: 'codex_probe_temporarily_unavailable' }),
+        ],
+        /^ {2}Weekly: 30% used.*\(last known\)$/m,
+      ],
+    ];
+    for (const [name, candidates, line] of lastKnown) {
+      const tip = buildCockpitStatusTooltip(build(candidates));
+      assert.ok(line.test(tip), `${name}: expected a last-known window line, got: ${tip}`);
+    }
+
+    const freshTip = buildCockpitStatusTooltip(build([claudeCandidate()]));
+    assert.ok(/^ {2}5-hour: 42% used/m.test(freshTip), `fresh 5h line missing, got: ${freshTip}`);
+    assert.ok(!freshTip.includes('(last known)'), `a fresh value carries no marker: ${freshTip}`);
   });
 });
