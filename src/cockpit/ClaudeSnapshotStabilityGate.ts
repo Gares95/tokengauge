@@ -104,6 +104,7 @@
 
 import type { CockpitFieldReason } from '../core/cockpit/CockpitState';
 import type { SourceCandidate } from '../core/cockpit/SourcePriorityResolver';
+import { isWindowExpired } from './CockpitStabilizationPass';
 
 // The sliding evidence window for writer-interleave collision
 // detection. Collision is ACTIVE iff at least two writer SWITCHES (the read key
@@ -385,17 +386,23 @@ export function createClaudeSnapshotStabilityGate(
   // restamping it with the incoming time would let a lagging writer keep an old
   // maximum looking fresh indefinitely. The candidate takes the oldest time because
   // the incoming model, context and cost share its one anchor, and unknown wins
-  // because a fold must never turn unknown evidence into known.
+  // because a fold must never turn unknown evidence into known. A held window that
+  // has expired by the stabilization pass's rule is no longer shown, so its evidence
+  // must not keep the card stale; a missing or unparseable reset time never expires.
   function withConservativeValues(incoming: SourceCandidate): {
     candidate: SourceCandidate;
   } {
     const { producedAtMs: incomingAnchorMs, ...rest } = incoming;
     const session = reduceMetric('session', incoming.session, incomingAnchorMs);
     const weekly = reduceMetric('weekly', incoming.weekly, incomingAnchorMs);
+    const nowMs = deps.now().getTime();
 
     const anchors = [incomingAnchorMs];
-    for (const metric of ['session', 'weekly'] as const) {
-      if (holds[metric].usedPct !== undefined) {
+    for (const [metric, emitted] of [
+      ['session', session],
+      ['weekly', weekly],
+    ] as const) {
+      if (holds[metric].usedPct !== undefined && !isWindowExpired(emitted, nowMs)) {
         anchors.push(holds[metric].evidenceAtMs);
       }
     }

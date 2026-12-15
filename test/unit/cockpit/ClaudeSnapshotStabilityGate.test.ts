@@ -21,6 +21,7 @@ import {
   createClaudeSnapshotStabilityGate,
   LABEL_RECOVERY_REFRESHES,
 } from '../../../src/cockpit/ClaudeSnapshotStabilityGate';
+import { createCockpitStabilizationPass } from '../../../src/cockpit/CockpitStabilizationPass';
 import { buildGaugeCardViewModels } from '../../../src/cockpit/GaugeCardViewModel';
 import { resolve, type SourceCandidate } from '../../../src/core/cockpit/SourcePriorityResolver';
 
@@ -2044,5 +2045,210 @@ suite('ClaudeSnapshotStabilityGate: re-emitted values keep their evidence time',
     assert.equal(held.producedAtMs, T0);
     assert.equal(resolve([held], { now: clock.now }).session.usedPct.reason, 'native_status_stale');
     assert.equal(claudeCard(out, T0 + 6 * 60_000).freshness, 'stale');
+  });
+});
+
+// A held window that has expired by the stabilization pass's own rule is no
+// longer shown, so its evidence time stops counting toward the card's anchor.
+// Every still-applicable metric's evidence keeps counting exactly as before.
+suite('ClaudeSnapshotStabilityGate: expired held windows stop anchoring freshness', () => {
+  const T = Date.parse('2026-06-11T12:00:00.000Z');
+  const MINUTE = 60_000;
+  const DAY = 24 * 60 * MINUTE;
+  const SESSION_RESET = new Date(T + 4 * 60 * MINUTE).toISOString();
+  const R = T + 20 * MINUTE;
+  const WEEKLY_W = new Date(R).toISOString();
+  const NEXT_WEEK = new Date(T + 7 * DAY).toISOString();
+
+  function harness() {
+    const clock = clockFrom(T);
+    const gate = createClaudeSnapshotStabilityGate({ now: clock.now });
+    const pass = createCockpitStabilizationPass({ now: clock.now });
+    return {
+      feed(atMs: number, candidate: SourceCandidate): SourceCandidate {
+        clock.set(atMs);
+        return claudeOf(gate.step([candidate]));
+      },
+      shown(atMs: number, candidate: SourceCandidate): SourceCandidate {
+        clock.set(atMs);
+        return claudeOf(pass.step([candidate]));
+      },
+    };
+  }
+
+  function sessionOnly(usedPct: number, anchorMs: number | 'unknown'): SourceCandidate {
+    return claudeSnapshot({ usedPct, workspaceHash: WS_A, resetsAt: SESSION_RESET, anchorMs });
+  }
+
+  function withWeekly(
+    usedPct: number,
+    weeklyUsedPct: number,
+    weeklyResetsAt: string | undefined,
+    anchorMs: number | 'unknown',
+  ): SourceCandidate {
+    return claudeSnapshot({
+      usedPct,
+      workspaceHash: WS_A,
+      resetsAt: SESSION_RESET,
+      weeklyUsedPct,
+      ...(weeklyResetsAt !== undefined ? { weeklyResetsAt } : {}),
+      anchorMs,
+    });
+  }
+
+  function weeklyOnly(weeklyUsedPct: number, resetsAt: string, anchorMs: number): SourceCandidate {
+    return {
+      sourceTier: 'statusline_snapshot',
+      producedAtMs: anchorMs,
+      scope: { provider: 'anthropic', agent: 'claude-code', model: 'claude-opus-4' },
+      confidence: 'high',
+      weekly: { usedPct: weeklyUsedPct, leftPct: 100 - weeklyUsedPct, resetsAt },
+      workspaceHash: WS_A,
+    };
+  }
+
+  function sessionField(candidate: SourceCandidate, nowMs: number) {
+    return resolve([candidate], { now: () => new Date(nowMs) }).session.usedPct;
+  }
+
+  test('A held window that has not expired still anchors the card', () => {
+    const h = harness();
+    h.feed(T, withWeekly(40, 60, WEEKLY_W, T));
+    const out = h.feed(T + 6 * MINUTE, sessionOnly(41, T + 6 * MINUTE));
+    assert.equal(out.session?.usedPct, 41);
+    assert.equal(out.weekly?.usedPct, 60);
+    assert.equal(out.producedAtMs, T);
+    assert.equal(sessionField(out, T + 6 * MINUTE).reason, 'native_status_stale');
+  });
+
+  test('The expiry boundary is the reset instant itself, by the same rule that hides the window', () => {
+    const h = harness();
+    h.feed(T, withWeekly(40, 60, WEEKLY_W, T));
+    for (const atMs of [T + 5 * MINUTE, T + 10 * MINUTE, R]) {
+      const out = h.feed(atMs, sessionOnly(40, atMs));
+      assert.equal(out.producedAtMs, T, `${(atMs - T) / MINUTE} min`);
+      assert.equal(h.shown(atMs, out).weekly?.usedPct, 60, `${(atMs - T) / MINUTE} min`);
+    }
+    const afterReset = h.feed(R + 1, sessionOnly(40, R + 1));
+    assert.equal(afterReset.producedAtMs, R + 1);
+    assert.equal(h.shown(R + 1, afterReset).weekly, undefined);
+    for (const atMs of [R + MINUTE, R + 10 * MINUTE, R + 60 * MINUTE]) {
+      const out = h.feed(atMs, sessionOnly(40, atMs));
+      assert.notEqual(out.producedAtMs, T, `${(atMs - R) / MINUTE} min after the reset`);
+      assert.equal(out.producedAtMs, atMs, `${(atMs - R) / MINUTE} min after the reset`);
+    }
+  });
+
+  test('After the expiry a session sample at its own instant reads fresh', () => {
+    const h = harness();
+    h.feed(T, withWeekly(40, 60, WEEKLY_W, T));
+    h.feed(T + 6 * MINUTE, sessionOnly(40, T + 6 * MINUTE));
+    const at = T + 25 * MINUTE;
+    const out = h.feed(at, sessionOnly(41, at));
+    assert.equal(out.session?.usedPct, 41);
+    assert.equal(out.producedAtMs, at);
+    const field = sessionField(out, at);
+    assert.equal(field.reason, undefined);
+    assert.equal(field.freshnessMs, 0);
+  });
+
+  test('Stale or unknown remaining evidence still keeps the card stale or unknown', () => {
+    const stale = harness();
+    stale.feed(T, withWeekly(40, 60, WEEKLY_W, T));
+    stale.feed(T + MINUTE, sessionOnly(50, T + MINUTE));
+    const rejected = stale.feed(T + 25 * MINUTE, sessionOnly(45, T + 25 * MINUTE));
+    assert.equal(rejected.session?.usedPct, 50);
+    assert.equal(rejected.producedAtMs, T + MINUTE);
+    const field = sessionField(rejected, T + 25 * MINUTE);
+    assert.equal(field.reason, 'native_status_stale');
+    assert.equal(field.freshnessMs, 24 * MINUTE);
+
+    const unknownIncoming = harness();
+    unknownIncoming.feed(T, withWeekly(40, 60, WEEKLY_W, T));
+    const unknownOut = unknownIncoming.feed(T + 25 * MINUTE, sessionOnly(41, 'unknown'));
+    assert.equal('producedAtMs' in unknownOut, false);
+
+    const unknownHeld = harness();
+    unknownHeld.feed(T, withWeekly(40, 60, WEEKLY_W, T));
+    unknownHeld.feed(T + 22 * MINUTE, sessionOnly(45, 'unknown'));
+    const carried = unknownHeld.feed(T + 23 * MINUTE, weeklyOnly(5, NEXT_WEEK, T + 23 * MINUTE));
+    assert.equal(carried.session?.usedPct, 45);
+    assert.equal('producedAtMs' in carried, false);
+    const rejectedLower = unknownHeld.feed(T + 24 * MINUTE, sessionOnly(44, T + 24 * MINUTE));
+    assert.equal(rejectedLower.session?.usedPct, 45);
+    assert.equal('producedAtMs' in rejectedLower, false);
+  });
+
+  test('A missing or invalid reset time never counts as expired', () => {
+    for (const weeklyResetsAt of [undefined, 'not-a-date']) {
+      const h = harness();
+      h.feed(T, withWeekly(40, 60, weeklyResetsAt, T));
+      for (const atMs of [T + 60 * MINUTE, T + DAY, T + 3 * DAY, T + 7 * DAY, T + 8 * DAY]) {
+        const sample = claudeSnapshot({
+          usedPct: 40,
+          workspaceHash: WS_A,
+          resetsAt: new Date(atMs + 4 * 60 * MINUTE).toISOString(),
+          anchorMs: atMs,
+        });
+        const out = h.feed(atMs, sample);
+        const label = `${weeklyResetsAt ?? 'no reset time'} at +${(atMs - T) / MINUTE} min`;
+        assert.equal(out.weekly?.usedPct, 60, label);
+        assert.equal(out.producedAtMs, T, label);
+      }
+    }
+  });
+
+  test('A newer window for the expired metric is accepted and its evidence counts', () => {
+    const h = harness();
+    h.feed(T, withWeekly(40, 30, WEEKLY_W, T));
+    const afterExpiry = h.feed(T + 25 * MINUTE, sessionOnly(41, T + 25 * MINUTE));
+    assert.equal(afterExpiry.producedAtMs, T + 25 * MINUTE);
+
+    const reappeared = h.feed(T + 30 * MINUTE, withWeekly(40, 5, NEXT_WEEK, T + 30 * MINUTE));
+    assert.equal(reappeared.session?.usedPct, 41);
+    assert.equal(reappeared.weekly?.usedPct, 5);
+    assert.equal(reappeared.producedAtMs, T + 25 * MINUTE);
+    assert.equal(sessionField(reappeared, T + 30 * MINUTE).reason, undefined);
+    assert.equal(h.shown(T + 30 * MINUTE, reappeared).weekly?.usedPct, 5);
+
+    const confirmed = h.feed(T + 31 * MINUTE, withWeekly(41, 5, NEXT_WEEK, T + 31 * MINUTE));
+    assert.equal(confirmed.producedAtMs, T + 31 * MINUTE);
+    assert.equal(sessionField(confirmed, T + 31 * MINUTE).reason, undefined);
+
+    const sessionOnlyLater = h.feed(T + 40 * MINUTE, sessionOnly(42, T + 40 * MINUTE));
+    assert.equal(sessionOnlyLater.weekly?.usedPct, 5);
+    assert.equal(sessionOnlyLater.producedAtMs, T + 31 * MINUTE);
+  });
+
+  test('The expired window re-reported at its old reset time stays excluded and hidden', () => {
+    for (const order of [
+      [30, 25],
+      [25, 30],
+    ]) {
+      const h = harness();
+      h.feed(T, withWeekly(40, 30, WEEKLY_W, T));
+      for (const [i, weeklyUsedPct] of order.entries()) {
+        const atMs = T + (25 + i) * MINUTE;
+        const out = h.feed(atMs, withWeekly(41, weeklyUsedPct, WEEKLY_W, atMs));
+        const label = `${order.join(' then ')}: step ${i}`;
+        assert.equal(out.weekly?.usedPct, 30, label);
+        assert.equal(out.producedAtMs, atMs, label);
+        const shown = h.shown(atMs, out);
+        assert.equal(shown.weekly, undefined, label);
+        assert.equal(shown.unavailableReason, 'native_window_reset_pending', label);
+      }
+    }
+  });
+
+  test('An expired window with unknown evidence stops forcing unknown, only after it expires', () => {
+    const h = harness();
+    h.feed(T, withWeekly(40, 60, WEEKLY_W, 'unknown'));
+    for (const atMs of [T + 10 * MINUTE, R]) {
+      const out = h.feed(atMs, sessionOnly(41, atMs));
+      assert.equal('producedAtMs' in out, false, `${(atMs - T) / MINUTE} min`);
+    }
+    const after = h.feed(T + 21 * MINUTE, sessionOnly(42, T + 21 * MINUTE));
+    assert.equal(after.producedAtMs, T + 21 * MINUTE);
+    assert.equal(sessionField(after, T + 21 * MINUTE).reason, undefined);
   });
 });

@@ -1945,6 +1945,7 @@ suite('NativeStatusRefreshLoop — writer-anchored freshness through the real pi
     timestampMs?: number;
     usedPct: number;
     sessionIdHash?: string;
+    sevenDay?: { usedPct: number; resetsAtIso: string };
   }): string {
     return JSON.stringify({
       ...(over.timestampMs !== undefined
@@ -1952,7 +1953,17 @@ suite('NativeStatusRefreshLoop — writer-anchored freshness through the real pi
         : {}),
       model: { id: 'claude-opus-4' },
       ...(over.sessionIdHash !== undefined ? { session_id_hash: over.sessionIdHash } : {}),
-      rate_limits: { five_hour: { used_percentage: over.usedPct, resets_at_iso: RESETS_AT } },
+      rate_limits: {
+        five_hour: { used_percentage: over.usedPct, resets_at_iso: RESETS_AT },
+        ...(over.sevenDay !== undefined
+          ? {
+              seven_day: {
+                used_percentage: over.sevenDay.usedPct,
+                resets_at_iso: over.sevenDay.resetsAtIso,
+              },
+            }
+          : {}),
+      },
     });
   }
 
@@ -2343,5 +2354,45 @@ suite('NativeStatusRefreshLoop — writer-anchored freshness through the real pi
     assert.equal(posts.at(-1), currentPost);
     assert.equal(current.card().session.usedPct, 42);
     current.loop.dispose();
+  });
+
+  test('A window Claude Code stops reporting no longer pins the card stale after it expires', async () => {
+    const weeklyResetMs = T0 + 20 * MINUTE;
+    const clock = fakeClock(T0);
+    const file = {
+      body: snapshotBody({
+        timestampMs: T0,
+        usedPct: 10,
+        sevenDay: { usedPct: 30, resetsAtIso: new Date(weeklyResetMs).toISOString() },
+      }),
+    };
+    const p = realPipeline(clock, file);
+    await settle();
+    assert.equal(p.card().freshness, 'fresh');
+    assert.equal(p.card().weekly.usedPct, 30);
+
+    for (let minute = 1; minute <= 40; minute += 1) {
+      const writeAt = T0 + minute * MINUTE;
+      file.body = snapshotBody({ timestampMs: writeAt, usedPct: 10 + minute });
+      await p.readAt(writeAt);
+      const label = `T0 + ${minute} min`;
+      const card = p.card();
+      assert.equal(card.session.usedPct, 10 + minute, label);
+      if (minute <= 5) {
+        assert.equal(card.freshness, 'fresh', label);
+        assert.equal(p.emittedAnchor(), T0, label);
+      } else if (writeAt <= weeklyResetMs) {
+        assert.equal(card.freshness, 'stale', label);
+        assert.equal(card.session.state, 'stale', label);
+        assert.equal(card.weekly.usedPct, 30, label);
+        assert.equal(p.emittedAnchor(), T0, label);
+      } else {
+        assert.equal(card.freshness, 'fresh', label);
+        assert.equal(card.session.state, 'fresh', label);
+        assert.equal(card.weekly.usedPct, undefined, label);
+        assert.equal(p.emittedAnchor(), writeAt, label);
+      }
+    }
+    p.loop.dispose();
   });
 });

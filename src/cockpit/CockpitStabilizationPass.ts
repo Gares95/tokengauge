@@ -62,7 +62,7 @@ function resetMsOf(window: { resetsAt?: string } | undefined): number | undefine
 // A window is EXPIRED when it carries a parseable resetsAt that is strictly before
 // `now`. An absent / unparseable resetsAt is NOT expired (conservative: we never
 // drop a value we cannot prove has reset).
-function isWindowExpired(
+export function isWindowExpired(
   window: { usedPct?: number; resetsAt?: string } | undefined,
   nowMs: number,
 ): boolean {
