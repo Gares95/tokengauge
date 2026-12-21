@@ -129,6 +129,9 @@ export interface CodexAppServerProbeOptions {
   readonly timeoutMs?: number;
   // Explicit child cwd (the wiring passes the user's home dir).
   readonly cwd?: string;
+  // The environment the allowlist reads from; tests pass a fixed map so the
+  // child's environment never depends on the machine running them.
+  readonly hostEnv?: NodeJS.ProcessEnv;
 }
 
 // ---------------------------------------------------------------------------
@@ -299,6 +302,7 @@ export class CodexAppServerProbe {
   private readonly diagnostics?: CodexProbeDiagnosticLike;
   private readonly timeoutMs: number;
   private readonly cwd?: string;
+  private readonly hostEnv: NodeJS.ProcessEnv;
 
   public constructor(options: CodexAppServerProbeOptions) {
     this.runner = options.runner;
@@ -306,6 +310,7 @@ export class CodexAppServerProbe {
     this.diagnostics = options.diagnostics;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.cwd = options.cwd;
+    this.hostEnv = options.hostEnv ?? process.env;
   }
 
   // Cancellation follows standard AbortSignal semantics. Once `signal` aborts
@@ -480,7 +485,7 @@ export class CodexAppServerProbe {
     // interactive test had, but our minimal spawn did not). Forward an explicit
     // ALLOWLIST (never the full host env) — each only when present. These go to the
     // user's OWN codex tool; they are never stored, displayed, or surfaced.
-    const env: Record<string, string> = { PATH: process.env.PATH ?? '' };
+    const env: Record<string, string> = { PATH: this.hostEnv.PATH ?? '' };
     const forward = [
       'HOME',
       'CODEX_HOME',
@@ -504,7 +509,7 @@ export class CodexAppServerProbe {
       forward.push('USERPROFILE', 'PATHEXT', 'APPDATA', 'LOCALAPPDATA');
     }
     for (const key of forward) {
-      const value = process.env[key];
+      const value = this.hostEnv[key];
       if (value !== undefined) {
         env[key] = value;
       }

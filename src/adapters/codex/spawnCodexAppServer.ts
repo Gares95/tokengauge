@@ -43,12 +43,19 @@ const MAX_NVM_VERSION_CANDIDATES = 48;
 // budget and never cuts short a slow but live exchange.
 const WATCHDOG_TIMEOUT_MULTIPLIER = 2;
 
+export interface CodexSpawnDeps {
+  readonly spawn: typeof import('node:child_process').spawn;
+}
+
+export const DEFAULT_CODEX_SPAWN_DEPS: CodexSpawnDeps = Object.freeze({ spawn });
+
 // Cancellation (request.signal): every process start below re-checks the
 // signal, so nothing is started once it has aborted; a child that finished
 // starting after the abort is killed instead of returned; the call rejects
 // with signal.reason.
 export async function spawnCodexAppServerExchange(
   request: CodexProbeRunRequest,
+  deps: CodexSpawnDeps = DEFAULT_CODEX_SPAWN_DEPS,
 ): Promise<CodexProbeRunResult> {
   const fromPath = await spawnCodexAppServerProcess(
     'codex',
@@ -56,12 +63,13 @@ export async function spawnCodexAppServerExchange(
     'extension_path_found',
     'extension_path_not_found',
     request,
+    deps,
   );
   if (fromPath.found) {
     return keepUnlessAborted(fromPath, request.signal);
   }
 
-  const resolved = await resolveCodexExecutableFromUserShell(request);
+  const resolved = await resolveCodexExecutableFromUserShell(request, deps);
   if (resolved !== null) {
     const fromShell = await spawnCodexAppServerProcess(
       resolved.executable,
@@ -69,6 +77,7 @@ export async function spawnCodexAppServerExchange(
       resolved.foundStage,
       'user_shell_not_found',
       request,
+      deps,
     );
     if (fromShell.found) {
       return keepUnlessAborted(fromShell, request.signal);
@@ -83,6 +92,7 @@ export async function spawnCodexAppServerExchange(
       userBin.foundStage,
       'user_bin_not_found',
       request,
+      deps,
     );
     if (fromUserBin.found) {
       return keepUnlessAborted(fromUserBin, request.signal);
@@ -97,6 +107,7 @@ export async function spawnCodexAppServerExchange(
       nvm.foundStage,
       'nvm_not_found',
       request,
+      deps,
     );
     if (fromNvm.found) {
       return keepUnlessAborted(fromNvm, request.signal);
@@ -124,6 +135,7 @@ function spawnCodexAppServerProcess(
   foundStage: CodexCliResolverStage,
   notFoundStage: CodexCliResolverStage,
   request: CodexProbeRunRequest,
+  deps: CodexSpawnDeps,
 ): Promise<CodexProbeRunResult> {
   return new Promise<CodexProbeRunResult>((resolve, reject) => {
     // Never start codex for a cancelled probe.
@@ -136,7 +148,7 @@ function spawnCodexAppServerProcess(
 
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(executable, [...request.args], {
+      child = deps.spawn(executable, [...request.args], {
         shell: false,
         env: { ...request.env },
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -330,6 +342,7 @@ function notFoundResult(cliResolverStage: CodexCliResolverStage): CodexProbeRunR
 
 async function resolveCodexExecutableFromUserShell(
   request: CodexProbeRunRequest,
+  deps: CodexSpawnDeps,
 ): Promise<ResolvedCodexExecutable | null> {
   const shellPath = validateUserShell(request.env.SHELL);
   if (shellPath === null) {
@@ -347,7 +360,7 @@ async function resolveCodexExecutableFromUserShell(
 
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(shellPath, args, {
+      child = deps.spawn(shellPath, args, {
         shell: false,
         env: { ...request.env },
         stdio: ['ignore', 'pipe', 'ignore'],
