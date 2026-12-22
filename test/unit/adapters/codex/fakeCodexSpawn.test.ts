@@ -15,11 +15,13 @@ import {
 import { DEFAULT_CODEX_SPAWN_DEPS } from '../../../../src/adapters/codex/spawnCodexAppServer';
 import {
   APPROVED_SHELLS,
+  appServerSpawnOptions,
   createGuardedSpawn,
   fakeCodexPath,
   fakeShellPath,
   type GuardedSpawn,
   type GuardPlan,
+  OWNS_PROCESS_GROUPS,
   type PassThroughEntry,
   POSIX_PASS_THROUGH,
   RESOLVER_PASS_THROUGH_TITLES,
@@ -59,13 +61,7 @@ suite('Fake Codex spawn: fail-closed harness', () => {
   }
 
   function appServerOptions(overrides: childProcess.SpawnOptions = {}): childProcess.SpawnOptions {
-    return {
-      shell: false,
-      env: { PATH: root, HOME: root },
-      stdio: ['pipe', 'pipe', 'pipe'],
-      cwd: root,
-      ...overrides,
-    };
+    return { ...appServerSpawnOptions(root, { PATH: root, HOME: root }), ...overrides };
   }
 
   function request(env: Record<string, string>): CodexProbeRunRequest {
@@ -139,20 +135,41 @@ suite('Fake Codex spawn: fail-closed harness', () => {
   });
 
   test('Runner options outside the expected shape are refused before anything starts', () => {
-    const fake = makeGuard({ codex: { kind: 'app-server', behaviour: 'reply' } });
-    const refused: readonly [childProcess.SpawnOptions, RegExp][] = [
+    const shell = fakeShellPath(root);
+    const fake = makeGuard({
+      codex: { kind: 'app-server', behaviour: 'reply' },
+      shell: { path: shell, behaviour: 'empty' },
+    });
+    // An app-server start leads its own process group exactly where the OS has
+    // them; any other `detached` value is refused.
+    const detachedRefused: readonly childProcess.SpawnOptions[] = OWNS_PROCESS_GROUPS
+      ? [{ detached: false }, { detached: undefined }]
+      : [{ detached: false }, { detached: true }];
+    const refused: [childProcess.SpawnOptions, RegExp][] = [
       [{ env: { PATH: root, HOME: root, EXTRA: 'x' } }, /env key outside the allowlist: EXTRA/],
       [{ env: { PATH: root, ELECTRON_RUN_AS_NODE: '1' } }, /sets ELECTRON_RUN_AS_NODE/],
       [{ shell: true }, /shell is not false/],
       [{ stdio: ['pipe', 'pipe', 'inherit'] }, /unexpected stdio/],
       [{ cwd: path.join(root, 'elsewhere') }, /unexpected cwd/],
-      [{ detached: false }, /unexpected option detached/],
     ];
+    for (const overrides of detachedRefused) {
+      refused.push([overrides, /unexpected option detached/]);
+    }
     for (const [overrides, message] of refused) {
       const options = appServerOptions(overrides);
       assert.throws(() => fake.spawn('codex', ['app-server'], options), message);
     }
-    assert.equal(fake.violations.length, refused.length);
+    // The login-shell lookup never leads a process group.
+    const shellOptions: childProcess.SpawnOptions = {
+      shell: false,
+      env: { PATH: root, HOME: root, SHELL: shell },
+      stdio: ['ignore', 'pipe', 'ignore'],
+      cwd: root,
+      detached: true,
+    };
+    const shellArgs = ['-lc', 'command -v codex'];
+    assert.throws(() => fake.spawn(shell, shellArgs, shellOptions), /unexpected option detached/);
+    assert.equal(fake.violations.length, refused.length + 1);
     assert.deepEqual(fake.starts, []);
     assert.equal(fake.children.length, 0);
   });
@@ -296,12 +313,7 @@ suite('Fake Codex spawn: pass-through limits', () => {
   }
 
   function appServerOptions(cwd: string): childProcess.SpawnOptions {
-    return {
-      shell: false,
-      env: { PATH: cwd, HOME: cwd, SHELL: cwd },
-      stdio: ['pipe', 'pipe', 'pipe'],
-      cwd,
-    };
+    return appServerSpawnOptions(cwd, { PATH: cwd, HOME: cwd, SHELL: cwd });
   }
 
   function shellOptions(env: Record<string, string>): childProcess.SpawnOptions {
@@ -530,6 +542,26 @@ suite('Codex runner and probe defaults', () => {
   test("The runner's default spawn dependency is Node's own spawn", () => {
     assert.equal(DEFAULT_CODEX_SPAWN_DEPS.spawn, childProcess.spawn);
     assert.ok(Object.isFrozen(DEFAULT_CODEX_SPAWN_DEPS));
+  });
+
+  // Replaced only for the call: nothing is signalled.
+  test("The runner's default kill dependency is process.kill", () => {
+    const calls: [number, string | number | undefined][] = [];
+    const realKill = process.kill;
+    process.kill = (pid: number, signal?: string | number): true => {
+      calls.push([pid, signal]);
+      return true;
+    };
+    try {
+      DEFAULT_CODEX_SPAWN_DEPS.kill(-4242, 'SIGKILL');
+      DEFAULT_CODEX_SPAWN_DEPS.kill(-4242, 0);
+    } finally {
+      process.kill = realKill;
+    }
+    assert.deepEqual(calls, [
+      [-4242, 'SIGKILL'],
+      [-4242, 0],
+    ]);
   });
 
   test('A probe without hostEnv forwards the same allowlisted environment as before', async () => {

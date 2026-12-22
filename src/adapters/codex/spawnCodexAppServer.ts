@@ -42,12 +42,27 @@ const MAX_NVM_VERSION_CANDIDATES = 48;
 // a backstop for a caller that never kills the child, so it allows that whole
 // budget and never cuts short a slow but live exchange.
 const WATCHDOG_TIMEOUT_MULTIPLIER = 2;
+const CLEANUP_BOUND_MS = 2_000;
+const CLEANUP_POLL_MS = 25;
 
 export interface CodexSpawnDeps {
   readonly spawn: typeof import('node:child_process').spawn;
+  readonly kill: (pid: number, signal: NodeJS.Signals | 0) => void;
 }
 
-export const DEFAULT_CODEX_SPAWN_DEPS: CodexSpawnDeps = Object.freeze({ spawn });
+export const DEFAULT_CODEX_SPAWN_DEPS: CodexSpawnDeps = Object.freeze({
+  spawn,
+  kill: (pid: number, signal: NodeJS.Signals | 0) => process.kill(pid, signal),
+});
+
+// `confirmed` only from observed evidence: on POSIX the leader's exit and the
+// group probe answering ESRCH, on Windows the child's close. A signal sent is
+// never evidence.
+export type CodexChildCleanup = 'not_started' | 'pending' | 'confirmed' | 'unconfirmed';
+
+export interface CodexChildObserver {
+  cleanup(value: CodexChildCleanup): void;
+}
 
 // Cancellation (request.signal): every process start below re-checks the
 // signal, so nothing is started once it has aborted; a child that finished
@@ -56,6 +71,7 @@ export const DEFAULT_CODEX_SPAWN_DEPS: CodexSpawnDeps = Object.freeze({ spawn })
 export async function spawnCodexAppServerExchange(
   request: CodexProbeRunRequest,
   deps: CodexSpawnDeps = DEFAULT_CODEX_SPAWN_DEPS,
+  observer?: CodexChildObserver,
 ): Promise<CodexProbeRunResult> {
   const fromPath = await spawnCodexAppServerProcess(
     'codex',
@@ -64,6 +80,7 @@ export async function spawnCodexAppServerExchange(
     'extension_path_not_found',
     request,
     deps,
+    observer,
   );
   if (fromPath.found) {
     return keepUnlessAborted(fromPath, request.signal);
@@ -78,6 +95,7 @@ export async function spawnCodexAppServerExchange(
       'user_shell_not_found',
       request,
       deps,
+      observer,
     );
     if (fromShell.found) {
       return keepUnlessAborted(fromShell, request.signal);
@@ -93,6 +111,7 @@ export async function spawnCodexAppServerExchange(
       'user_bin_not_found',
       request,
       deps,
+      observer,
     );
     if (fromUserBin.found) {
       return keepUnlessAborted(fromUserBin, request.signal);
@@ -108,6 +127,7 @@ export async function spawnCodexAppServerExchange(
       'nvm_not_found',
       request,
       deps,
+      observer,
     );
     if (fromNvm.found) {
       return keepUnlessAborted(fromNvm, request.signal);
@@ -136,6 +156,7 @@ function spawnCodexAppServerProcess(
   notFoundStage: CodexCliResolverStage,
   request: CodexProbeRunRequest,
   deps: CodexSpawnDeps,
+  observer: CodexChildObserver | undefined,
 ): Promise<CodexProbeRunResult> {
   return new Promise<CodexProbeRunResult>((resolve, reject) => {
     // Never start codex for a cancelled probe.
@@ -152,11 +173,13 @@ function spawnCodexAppServerProcess(
         shell: false,
         env: { ...request.env },
         stdio: ['pipe', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
         // A stable cwd (the user's home) — the ext host's default
         // cwd is unpredictable and codex app-server startup can be cwd-sensitive.
         ...(request.cwd !== undefined ? { cwd: request.cwd } : {}),
       });
     } catch {
+      observer?.cleanup('not_started');
       resolve({
         found: false,
         cliResolver,
@@ -168,20 +191,86 @@ function spawnCodexAppServerProcess(
       return;
     }
 
-    let killed = false;
-    // Every terminal path (caller kill, watchdog, spawn error, child exit) goes
-    // through here. Only this child's own handle is signalled; Node no-ops the
-    // call once the child has exited, so a recycled pid is never touched.
-    const kill = (): void => {
-      if (killed) return;
-      killed = true;
-      clearTimeout(watchdog);
-      request.signal?.removeEventListener('abort', onAbort);
+    const stdin = child.stdin;
+    const stdout = child.stdout;
+    let owned: 'running' | 'released' = 'running';
+    let spawned = false;
+    let leaderExited = false;
+    let closed = false;
+
+    const killChild = (): void => {
       try {
         child.kill('SIGKILL');
       } catch {
         // already gone — nothing to do.
       }
+    };
+
+    // On POSIX the child leads a new process group that only this probe owns,
+    // so ending the group also ends a launcher's native child. A process that
+    // starts its own session leaves the group and is not reached.
+    const endOwnedProcesses = (): void => {
+      const group = ownedProcessGroup(child.pid);
+      if (group === undefined) {
+        killChild();
+        return;
+      }
+      try {
+        deps.kill(-group, 'SIGKILL');
+      } catch (error) {
+        // ESRCH: the group is already gone. Anything else ends the leader at least.
+        if (errnoCode(error) !== 'ESRCH') killChild();
+      }
+    };
+
+    const cleanupObserved = (group: number | undefined): boolean => {
+      if (process.platform === 'win32') return closed;
+      if (!leaderExited || group === undefined) return false;
+      try {
+        deps.kill(-group, 0);
+        return false;
+      } catch (error) {
+        // macOS answers EPERM while only zombies remain, so EPERM keeps polling.
+        return errnoCode(error) === 'ESRCH';
+      }
+    };
+
+    // Runs on unref'd timers after the result path has moved on, and never
+    // signals once it has reported.
+    const checkCleanup = (): void => {
+      const group = ownedProcessGroup(child.pid);
+      const startedAt = performance.now();
+      const poll = (): void => {
+        if (cleanupObserved(group)) {
+          observer?.cleanup('confirmed');
+          return;
+        }
+        if (performance.now() - startedAt >= CLEANUP_BOUND_MS) {
+          observer?.cleanup('unconfirmed');
+          return;
+        }
+        const timer = setTimeout(poll, CLEANUP_POLL_MS);
+        if (typeof timer.unref === 'function') timer.unref();
+      };
+      const first = setTimeout(poll, CLEANUP_POLL_MS);
+      if (typeof first.unref === 'function') first.unref();
+    };
+
+    // Every terminal path (caller kill, abort, watchdog, spawn error, child
+    // exit) goes through here, and only the first one acts.
+    const kill = (): void => {
+      if (owned === 'released') return;
+      owned = 'released';
+      clearTimeout(watchdog);
+      request.signal?.removeEventListener('abort', onAbort);
+      if (!spawned && child.pid === undefined) {
+        observer?.cleanup('not_started');
+        return;
+      }
+      endOwnedProcesses();
+      if (stdin !== null) stdin.destroy();
+      observer?.cleanup('pending');
+      checkCleanup();
     };
 
     // Hard watchdog: independent of the probe's per-call timeout, guarantees the
@@ -192,8 +281,8 @@ function spawnCodexAppServerProcess(
       watchdog.unref();
     }
 
-    // Abort kills this child, and only this child. kill() also removes the
-    // listener, so a signal shared by every probe of a loop accumulates none.
+    // Abort ends this probe's own processes and nothing else. kill() also removes
+    // the listener, so a signal shared by every probe of a loop accumulates none.
     const onAbort = (): void => kill();
     request.signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -204,7 +293,16 @@ function spawnCodexAppServerProcess(
       resolve(result);
     };
 
-    child.once('error', () => {
+    child.once('exit', () => {
+      leaderExited = true;
+    });
+    child.once('close', () => {
+      closed = true;
+    });
+
+    // Kept for the child's lifetime: a refused ChildProcess.kill is emitted as
+    // 'error', which would otherwise be uncaught.
+    child.on('error', () => {
       kill();
       settle({
         found: false,
@@ -216,8 +314,6 @@ function spawnCodexAppServerProcess(
       });
     });
 
-    const stdin = child.stdin;
-    const stdout = child.stdout;
     if (stdin === null || stdout === null) {
       kill();
       settle({
@@ -291,6 +387,7 @@ function spawnCodexAppServerProcess(
 
     const exchange: CodexProbeExchange = {
       writeLine: (obj: unknown): void => {
+        if (owned === 'released') return;
         try {
           request.onIo?.('stdin_write_started');
           stdin.write(`${JSON.stringify(obj)}\n`);
@@ -324,9 +421,21 @@ function spawnCodexAppServerProcess(
     });
 
     child.once('spawn', () => {
+      spawned = true;
       settle({ found: true, cliResolver, cliResolverStage: foundStage, stderr, exchange, kill });
     });
   });
+}
+
+function ownedProcessGroup(pid: number | undefined): number | undefined {
+  if (process.platform === 'win32') return undefined;
+  // Signalling -1 would reach every process of the user, and 0 the caller's own group.
+  return pid !== undefined && Number.isInteger(pid) && pid > 1 ? pid : undefined;
+}
+
+function errnoCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return undefined;
+  return typeof error.code === 'string' ? error.code : undefined;
 }
 
 function notFoundResult(cliResolverStage: CodexCliResolverStage): CodexProbeRunResult {
@@ -428,7 +537,7 @@ async function resolveCodexExecutableFromUserShell(
       }
     });
 
-    child.once('error', () => {
+    child.on('error', () => {
       kill();
       settle(null);
     });

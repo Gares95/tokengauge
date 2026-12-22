@@ -1,12 +1,13 @@
 // Fails the run when a Codex lifecycle test is skipped, missing, not run or
 // returns before its guarded start, and when any test could reach the runner
 // or the production probe run without the guarded spawn, or enable the probe
-// in an integration test.
+// in an integration test. The only Codex lifecycle files allowed a skip are the
+// POSIX-only ones listed below, and the process-group file only on win32.
 
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { startRegistry } from '../../../_helpers/fakeCodexSpawn';
+import { OWNS_PROCESS_GROUPS, startRegistry } from '../../../_helpers/fakeCodexSpawn';
 import {
   findSourceViolations,
   findStartViolations,
@@ -22,6 +23,19 @@ const RUNNER_CALLERS = [
   'test/unit/adapters/codex/codexProcessLifecycle.guard.test.ts',
 ];
 const PROBE_RUN_ENTRY = 'createCodexProbeRun';
+const PROCESS_GROUP_SOURCE = 'test/unit/adapters/codex/codexProcessGroup.posix.test.ts';
+const PROCESS_GROUP_COMPILED = 'codexProcessGroup.posix.test.js';
+// Deliberate POSIX-only exceptions: the 14 shell-resolver tests, and the
+// process-group signalling failures (Windows has no process groups).
+const POSIX_ONLY_FILES = [
+  'test/unit/adapters/codex/spawnCodexAppServer-stdio.test.ts',
+  PROCESS_GROUP_SOURCE,
+];
+const LIFECYCLE_TEST_FILES = [
+  'test/unit/cockpit/codexProbeLifecycle.test.ts',
+  'test/unit/cockpit/CockpitRuntime.codex.test.ts',
+];
+const PLATFORM_SKIP = "if (process.platform === 'win32') this.skip();";
 
 interface LifecycleTitles {
   readonly LIFECYCLE_TEST_TITLES: readonly string[];
@@ -32,6 +46,29 @@ interface LifecycleTitles {
 // the file being loaded when it is defined, and this file loads first.
 function lifecycleTitles(): LifecycleTitles {
   return require('./codexProcessLifecycle.test') as LifecycleTitles;
+}
+
+function processGroupTitles(): readonly string[] {
+  const loaded = require('./codexProcessGroup.posix.test') as {
+    readonly PROCESS_GROUP_TEST_TITLES: readonly string[];
+  };
+  return loaded.PROCESS_GROUP_TEST_TITLES;
+}
+
+const STRING_LITERAL = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`/g;
+
+// Code only: string literals and line comments are blanked, so a skip that a
+// test merely mentions is not counted.
+function codeOf(line: string): string {
+  return line.replace(STRING_LITERAL, "''").replace(/\/\/.*$/, '');
+}
+
+function skipLines(text: string): number[] {
+  const found: number[] = [];
+  for (const [index, line] of text.split(/\r?\n/).entries()) {
+    if (/\.skip\(/.test(codeOf(line))) found.push(index);
+  }
+  return found;
 }
 
 function filesUnder(dir: string): string[] {
@@ -59,6 +96,15 @@ suiteTeardown(function () {
   assert.ok(root !== undefined, 'lifecycle guard: no root suite');
   const { LIFECYCLE_TEST_TITLES, ZERO_START_TITLES } = lifecycleTitles();
   const source = fs.readFileSync(path.join(findRepoRoot(), LIFECYCLE_SOURCE), 'utf8');
+  const groupTitles = processGroupTitles();
+  // On Windows the process-group suite skips by platform; everywhere else every
+  // one of its tests must have run and started a guarded process.
+  const groupProblems = OWNS_PROCESS_GROUPS
+    ? [
+        ...findSuiteViolations(root, { file: PROCESS_GROUP_COMPILED, titles: groupTitles }),
+        ...findStartViolations(startRegistry, { titles: groupTitles, zeroStartTitles: [] }),
+      ]
+    : [];
   const problems = [
     ...findSuiteViolations(root, { file: LIFECYCLE_COMPILED, titles: LIFECYCLE_TEST_TITLES }),
     ...findSourceViolations(source).map((problem) => `${LIFECYCLE_SOURCE} ${problem}`),
@@ -66,6 +112,7 @@ suiteTeardown(function () {
       titles: LIFECYCLE_TEST_TITLES,
       zeroStartTitles: ZERO_START_TITLES,
     }),
+    ...groupProblems,
   ];
   assert.deepEqual(problems, [], `lifecycle guard: ${problems.join('; ')}`);
 });
@@ -87,6 +134,30 @@ suite('Codex lifecycle guard: source checks', () => {
       .map((file) => repoRelative(repoRoot, file))
       .filter((file) => !RUNNER_CALLERS.includes(file));
     assert.deepEqual(builders, [], `unguarded probe run builders: ${builders.join(', ')}`);
+  });
+
+  test('Only the listed POSIX-only files skip a Codex lifecycle test, and the process-group file only by platform in suiteSetup', () => {
+    const repoRoot = findRepoRoot();
+    const codexDir = path.join(repoRoot, 'test', 'unit', 'adapters', 'codex');
+    const codexFiles = filesUnder(codexDir).map((file) => repoRelative(repoRoot, file));
+    const files = [...codexFiles, ...LIFECYCLE_TEST_FILES];
+    const skipping = files.filter((file) => {
+      const text = fs.readFileSync(path.join(repoRoot, file), 'utf8');
+      return skipLines(text).length > 0;
+    });
+    const unlisted = skipping.filter((file) => !POSIX_ONLY_FILES.includes(file));
+    assert.deepEqual(unlisted, [], `skips outside the POSIX-only list: ${unlisted.join(', ')}`);
+
+    const lines = fs.readFileSync(path.join(repoRoot, PROCESS_GROUP_SOURCE), 'utf8').split(/\r?\n/);
+    const skips = skipLines(lines.join('\n'));
+    assert.equal(skips.length, 1, 'the process-group file skips in exactly one place');
+    const [at] = skips;
+    assert.equal(lines[at].trim(), PLATFORM_SKIP, 'the only skip condition is the platform');
+    assert.equal(
+      lines[at - 1].trim(),
+      'suiteSetup(function () {',
+      'the skip is decided in suiteSetup',
+    );
   });
 
   test('No integration test enables the Codex native status probe', () => {

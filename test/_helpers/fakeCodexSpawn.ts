@@ -26,7 +26,11 @@ import {
   type CodexProbeRunDeps,
   createCodexProbeRun,
 } from '../../src/adapters/codex/codexProbeRun';
-import { spawnCodexAppServerExchange } from '../../src/adapters/codex/spawnCodexAppServer';
+import {
+  type CodexChildObserver,
+  type CodexSpawnDeps,
+  spawnCodexAppServerExchange,
+} from '../../src/adapters/codex/spawnCodexAppServer';
 import type { SourceCandidate } from '../../src/core/cockpit/SourcePriorityResolver';
 import { findRepoRoot } from './repoRoot';
 
@@ -108,8 +112,22 @@ export interface TerminationRequest {
   readonly logBytes: number;
 }
 
+// One call of the runner's `kill` dependency (`deps`) or of a started child's
+// kill method (`child`). `outcome` is `delivered`, the errno code thrown, or
+// `refused` when the target was not an owned child or its group.
+export interface GuardedSignal {
+  readonly target: number;
+  readonly signal: NodeJS.Signals | number | undefined;
+  readonly via: 'deps' | 'child';
+  readonly outcome: string;
+}
+
 export interface GuardedChild {
   readonly child: childProcess.ChildProcess;
+  // The pid Node reported at spawn, kept even when a test forces child.pid.
+  readonly pid: number | undefined;
+  // The `detached` value the runner asked for.
+  readonly detached: boolean | undefined;
   readonly mapped: StartMapping;
   readonly requested: string;
   // The environment handed to the real spawn (the runner's plus the fake's own keys).
@@ -119,11 +137,18 @@ export interface GuardedChild {
   readonly closed: Promise<void>;
   readonly isClosed: () => boolean;
   readonly terminationRequests: readonly TerminationRequest[];
+  readonly hasExited: () => boolean;
+  // Calls of child.stdin.write, counted from the spawn on.
+  readonly stdinWrites: () => number;
 }
 
 export interface GuardedSpawn {
   readonly root: string;
   readonly spawn: typeof childProcess.spawn;
+  // The runner's `kill` dependency: only an owned child's pid or the group it
+  // leads is ever signalled; any other target is refused before delivery.
+  readonly kill: CodexSpawnDeps['kill'];
+  readonly signals: GuardedSignal[];
   readonly starts: GuardedStart[];
   readonly violations: string[];
   readonly children: GuardedChild[];
@@ -138,6 +163,11 @@ export interface GuardedSpawnOptions {
   readonly allowedEnvKeys: readonly string[];
   // The cwd every start must carry; defaults to the root.
   readonly cwd?: string;
+  // Test-only signalling failures: an errno code to throw instead of
+  // delivering the runner's signal to that target.
+  readonly killFault?: (target: number, signal: NodeJS.Signals | 0) => string | undefined;
+  // Test-only: the pid the runner sees on every started fixture.
+  readonly forcedPid?: { readonly value: number | undefined };
 }
 
 // An absolute path no plan can name: the self-tests use it to prove that an
@@ -170,6 +200,41 @@ export const APPROVED_SHELLS: readonly string[] = ['/bin/bash', '/usr/bin/bash']
 // pass-through start is refused.
 export const POSIX_PASS_THROUGH = process.platform !== 'win32';
 
+// The runner starts the app-server as the leader of its own process group on
+// POSIX and signals that group; Windows has no process groups.
+export const OWNS_PROCESS_GROUPS = process.platform !== 'win32';
+
+// The options the runner passes for an app-server start, for tests that start
+// a fake themselves.
+export function appServerSpawnOptions(
+  root: string,
+  env: Readonly<Record<string, string>>,
+): childProcess.SpawnOptions {
+  return {
+    shell: false,
+    env: { ...env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    ...(OWNS_PROCESS_GROUPS ? { detached: true } : {}),
+    cwd: root,
+  };
+}
+
+// The runner's evidence for `confirmed`, as the guard saw it: on POSIX the
+// leader exited and the last group probe answered ESRCH; on Windows the child
+// closed.
+export function cleanupEvidenceSeen(guard: GuardedSpawn, entry: GuardedChild): boolean {
+  if (!OWNS_PROCESS_GROUPS) return entry.isClosed();
+  if (!entry.hasExited() || entry.pid === undefined) return false;
+  const group = -entry.pid;
+  const probes = guard.signals.filter((call) => call.target === group && call.signal === 0);
+  return probes.at(-1)?.outcome === 'ESRCH';
+}
+
+// Signals the runner sent to end a child (probes with signal 0 excluded).
+export function terminationSignals(guard: GuardedSpawn): GuardedSignal[] {
+  return guard.signals.filter((call) => call.signal !== 0);
+}
+
 const startCounts = new Map<string, number>();
 let currentTest: string | undefined;
 
@@ -191,8 +256,9 @@ export function fakeCodexPath(dir: string): string {
 export function runGuardedExchange(
   request: CodexProbeRunRequest,
   guard: GuardedSpawn,
+  observer?: CodexChildObserver,
 ): Promise<CodexProbeRunResult> {
-  return spawnCodexAppServerExchange(request, { spawn: guard.spawn });
+  return spawnCodexAppServerExchange(request, { spawn: guard.spawn, kill: guard.kill }, observer);
 }
 
 type GuardFixedDeps = 'spawnDeps' | 'hostEnv' | 'homedir' | 'cwd';
@@ -216,7 +282,7 @@ export function createGuardedProbeRun(
     ...overrides,
     homedir: () => guard.root,
     hostEnv: { PATH: guard.root, HOME: guard.root, SHELL: fakeShellPath(guard.root) },
-    spawnDeps: { spawn: guard.spawn },
+    spawnDeps: { spawn: guard.spawn, kill: guard.kill },
   });
 }
 
@@ -225,7 +291,7 @@ interface CheckedOptions {
   readonly env: Record<string, string>;
 }
 
-const OPTION_KEYS = new Set(['shell', 'env', 'stdio', 'cwd']);
+const OPTION_KEYS = new Set(['shell', 'env', 'stdio', 'cwd', 'detached']);
 const APP_SERVER_STDIO = ['pipe', 'pipe', 'pipe'];
 const SHELL_STDIO = ['ignore', 'pipe', 'ignore'];
 
@@ -332,6 +398,7 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
   const starts: GuardedStart[] = [];
   const violations: string[] = [];
   const children: GuardedChild[] = [];
+  const signals: GuardedSignal[] = [];
   const passThrough = acceptedPassThrough(plan.passThrough ?? [], root, currentTest, violations);
 
   for (const file of Object.keys(plan.paths ?? {})) {
@@ -355,13 +422,21 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
   const checkOptions = (
     command: string,
     spawnOptions: childProcess.SpawnOptions | undefined,
-    stdio: readonly string[],
+    role: PassThroughEntry['role'],
   ): CheckedOptions => {
     if (spawnOptions === undefined) return refuse(`${command}: no spawn options`);
     for (const key of Object.keys(spawnOptions)) {
       if (!OPTION_KEYS.has(key)) refuse(`${command}: unexpected option ${key}`);
     }
+    // Only an app-server start on POSIX leads its own process group; the
+    // login-shell lookup never does.
+    const ownGroup = role === 'app-server' && OWNS_PROCESS_GROUPS;
+    const detached = Object.hasOwn(spawnOptions, 'detached') ? spawnOptions.detached : undefined;
+    if (ownGroup ? detached !== true : detached !== undefined) {
+      refuse(`${command}: unexpected option detached`);
+    }
     if (spawnOptions.shell !== false) refuse(`${command}: shell is not false`);
+    const stdio = role === 'app-server' ? APP_SERVER_STDIO : SHELL_STDIO;
     if (!sameList(spawnOptions.stdio, stdio)) refuse(`${command}: unexpected stdio`);
     if (spawnOptions.cwd !== expectedCwd) refuse(`${command}: unexpected cwd`);
     if (spawnOptions.env === undefined) return refuse(`${command}: no env`);
@@ -385,30 +460,53 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
     child: childProcess.ChildProcess,
     requested: string,
     mapped: Exclude<StartMapping, 'enoent'>,
+    checked: CheckedOptions,
     env: Readonly<Record<string, string>>,
     logPath: string,
   ): childProcess.ChildProcess => {
+    const pid = child.pid;
+    if (options.forcedPid !== undefined) {
+      Object.defineProperty(child, 'pid', { value: options.forcedPid.value, configurable: true });
+    }
     let closed = false;
+    let exited = false;
     const closedPromise = new Promise<void>((resolve) => {
       child.once('close', () => {
         closed = true;
         resolve();
       });
     });
+    child.once('exit', () => {
+      exited = true;
+    });
+    let writes = 0;
+    const stdin = child.stdin;
+    if (stdin !== null) {
+      const write = stdin.write.bind(stdin) as (...args: unknown[]) => boolean;
+      stdin.write = ((...args: unknown[]): boolean => {
+        writes += 1;
+        return write(...args);
+      }) as typeof stdin.write;
+    }
     const terminationRequests: TerminationRequest[] = [];
     const signalChild = child.kill.bind(child);
     child.kill = (signal?: NodeJS.Signals | number): boolean => {
       const logBytes = logSize(logPath);
       let succeeded = false;
+      let outcome = 'not delivered';
       try {
         succeeded = signalChild(signal);
+        if (succeeded) outcome = 'delivered';
         return succeeded;
       } finally {
         terminationRequests.push({ succeeded, logBytes });
+        signals.push({ target: pid ?? 0, signal, via: 'child', outcome });
       }
     };
     children.push({
       child,
+      pid,
+      detached: checked.options.detached,
       mapped,
       requested,
       env,
@@ -416,6 +514,8 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
       closed: closedPromise,
       isClosed: () => closed,
       terminationRequests,
+      hasExited: () => exited,
+      stdinWrites: () => writes,
     });
     return child;
   };
@@ -438,7 +538,7 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
       ...checked.options,
       env,
     });
-    return track(child, requested, mapped, env, logPath);
+    return track(child, requested, mapped, checked, env, logPath);
   };
 
   // Every check runs before anything starts, on the path as resolved now, so a
@@ -450,8 +550,7 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
     spawnOptions: childProcess.SpawnOptions | undefined,
   ): childProcess.ChildProcess => {
     if (!sameList(args, entry.args)) refuse(`${command}: unexpected arguments`);
-    const stdio = entry.role === 'app-server' ? APP_SERVER_STDIO : SHELL_STDIO;
-    const checked = checkOptions(command, spawnOptions, stdio);
+    const checked = checkOptions(command, spawnOptions, entry.role);
     const envKeys = Object.keys(checked.options.env ?? {}).sort();
     if (!sameList(envKeys, [...entry.envKeys].sort())) {
       refuse(`${command}: environment keys differ from the entry: ${envKeys.join(',')}`);
@@ -479,7 +578,7 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
     if (!POSIX_PASS_THROUGH) refuse(`${command}: pass-through is POSIX-only`);
     countStart(command, 'pass-through');
     const child = childProcess.spawn(command, [...args], checked.options);
-    return track(child, command, 'pass-through', checked.env, '');
+    return track(child, command, 'pass-through', checked, checked.env, '');
   };
 
   const startPlanned = (
@@ -489,7 +588,7 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
     spawnOptions: childProcess.SpawnOptions | undefined,
   ): childProcess.ChildProcess => {
     if (!sameList(args, ['app-server'])) refuse(`${requested}: unexpected arguments`);
-    const checked = checkOptions(requested, spawnOptions, APP_SERVER_STDIO);
+    const checked = checkOptions(requested, spawnOptions, 'app-server');
     if (entry.kind === 'enoent') {
       countStart(requested, 'enoent');
       return missingExecutable(requested, args);
@@ -520,7 +619,7 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
     if (shell !== undefined && command === shell.path) {
       const validFlag = args.length === 2 && (args[0] === '-lc' || args[0] === '-c');
       if (!validFlag) refuse(`${command}: unexpected shell arguments`);
-      const checked = checkOptions(command, spawnOptions, SHELL_STDIO);
+      const checked = checkOptions(command, spawnOptions, 'login-shell');
       const extraEnv = (logPath: string) => ({
         TG_FAKE_SHELL: shell.behaviour,
         TG_FAKE_LOG: logPath,
@@ -532,16 +631,60 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
     return startPlanned(command, planned, args, spawnOptions);
   };
 
+  // A group target is accepted only for a child that was asked to lead its own
+  // group, so a probe or kill can never reach a group this test did not create.
+  const ownerOf = (target: number): GuardedChild | undefined => {
+    for (const entry of children) {
+      if (entry.pid === undefined) continue;
+      if (target === entry.pid) return entry;
+      if (target === -entry.pid && entry.detached === true) return entry;
+    }
+    return undefined;
+  };
+
+  const ownedTarget = (target: number, signal: NodeJS.Signals | 0): GuardedChild => {
+    const owner = ownerOf(target);
+    if (owner !== undefined) return owner;
+    signals.push({ target, signal, via: 'deps', outcome: 'refused' });
+    return refuse(`kill ${target} ${signal}: not an owned child or the group it leads`);
+  };
+
+  const kill = (target: number, signal: NodeJS.Signals | 0): void => {
+    const owner = ownedTarget(target, signal);
+    const termination = signal !== 0;
+    const logBytes = termination ? logSize(owner.logPath) : 0;
+    const requests = owner.terminationRequests as TerminationRequest[];
+    const fault = options.killFault?.(target, signal);
+    try {
+      if (fault !== undefined) {
+        throw Object.assign(new Error(`kill ${fault}`), { code: fault, syscall: 'kill' });
+      }
+      process.kill(target, signal);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? 'error';
+      signals.push({ target, signal, via: 'deps', outcome: code });
+      if (termination) requests.push({ succeeded: false, logBytes });
+      throw error;
+    }
+    signals.push({ target, signal, via: 'deps', outcome: 'delivered' });
+    if (termination) requests.push({ succeeded: true, logBytes });
+  };
+
   return {
     root,
     spawn: guarded as unknown as typeof childProcess.spawn,
+    kill,
+    signals,
     starts,
     violations,
     children,
     assertClean(): void {
       assert.deepEqual(violations, [], `guarded spawn violations: ${violations.join('; ')}`);
+      const foreign = signals.filter((call) => ownerOf(call.target) === undefined);
+      const targets = foreign.map((call) => `${call.via} ${call.target} ${String(call.signal)}`);
+      assert.deepEqual(targets, [], `signals to a target that is not owned: ${targets.join(', ')}`);
       const open = children.filter((entry) => !entry.isClosed());
-      const described = open.map((entry) => `${entry.mapped} pid ${entry.child.pid}`);
+      const described = open.map((entry) => `${entry.mapped} pid ${entry.pid}`);
       assert.deepEqual(described, [], `children that never closed: ${described.join(', ')}`);
     },
     async waitForChildrenClosed(boundMs = 2_000): Promise<void> {
@@ -552,9 +695,19 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
       await Promise.race([Promise.all(children.map((entry) => entry.closed)), bound]);
       clearTimeout(timer);
     },
+    // Teardown only. A group is signalled only while its leader has not exited,
+    // so its id cannot have been reused.
     killRemaining(): void {
       for (const entry of children) {
-        if (!entry.isClosed()) entry.child.kill('SIGKILL');
+        if (entry.isClosed()) continue;
+        if (entry.detached === true && entry.pid !== undefined && !entry.hasExited()) {
+          try {
+            process.kill(-entry.pid, 'SIGKILL');
+          } catch {
+            // the group is already gone
+          }
+        }
+        entry.child.kill('SIGKILL');
       }
     },
   };

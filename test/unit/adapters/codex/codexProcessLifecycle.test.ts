@@ -3,9 +3,14 @@
 // Every test drives the REAL runner through the guarded spawn, which starts
 // only Node fixtures under process.execPath. Platform differences live in the
 // harness, never here. Each assertion waits on a process event (a close, a log
-// line, a pid disappearing) under a bound; only the watchdog case keeps a short
-// real timer. The guard file next to this one fails the run if any title below
-// is missing, not run, or records no guarded start.
+// line, a pid disappearing, a cleanup report) under a bound; only the two
+// watchdog cases keep a short real timer. The guard file next to this one fails
+// the run if any title below is missing, not run, or records no guarded start.
+//
+// Cleanup is reported by the runner's observer: `pending` when termination is
+// requested, `confirmed` only once the harness has seen the same evidence the
+// runner needs (cleanupEvidenceSeen). A signal sent is never taken as an exit,
+// and nothing here says anything about work on the provider's side.
 
 import * as assert from 'node:assert/strict';
 import type { SpawnOptions } from 'node:child_process';
@@ -17,7 +22,13 @@ import {
   CodexAppServerProbe,
   type CodexProbeRunRequest,
 } from '../../../../src/adapters/codex/CodexAppServerProbe';
+import type {
+  CodexChildCleanup,
+  CodexChildObserver,
+} from '../../../../src/adapters/codex/spawnCodexAppServer';
 import {
+  appServerSpawnOptions,
+  cleanupEvidenceSeen,
   createGuardedSpawn,
   fakeCodexPath,
   fakeShellPath,
@@ -26,7 +37,9 @@ import {
   type GuardPlan,
   runGuardedExchange,
   setCurrentTest,
+  terminationSignals,
 } from '../../../_helpers/fakeCodexSpawn';
+import { findRepoRoot } from '../../../_helpers/repoRoot';
 
 export const LIFECYCLE_TEST_TITLES: readonly string[] = [
   'The watchdog kills a child whose caller never calls kill()',
@@ -36,6 +49,16 @@ export const LIFECYCLE_TEST_TITLES: readonly string[] = [
   'Abort during the login-shell lookup kills the shell and never starts codex',
   'Lookups that find nothing leave no abort listener on a long-lived signal',
   'A child that finishes starting after the abort is killed and not returned',
+  "Abort ends a launcher's native child and reports cleanup confirmed only from evidence",
+  'A launcher that exits first has its group swept once and its native child ended',
+  'Repeated cancellation signals the owned child or group exactly once',
+  'An abort after a finished exchange signals nothing more',
+  'A spawn failure signals nothing and reports cleanup not started',
+  'A successful probe keeps its result shape and ends with cleanup confirmed',
+  'A probe that times out ends its child and confirms cleanup',
+  'A probe that fails on protocol drift ends its child and confirms cleanup',
+  'After an abort no further write is even attempted through the exchange',
+  'The login-shell lookup leads no process group and an abort ends only the shell',
 ];
 
 export const ZERO_START_TITLES: readonly string[] = [LIFECYCLE_TEST_TITLES[2]];
@@ -43,6 +66,18 @@ export const ZERO_START_TITLES: readonly string[] = [LIFECYCLE_TEST_TITLES[2]];
 const ALLOWED_ENV_KEYS = ['PATH', 'HOME', 'SHELL'];
 const POLL_STEP_MS = 25;
 const POLL_BOUND_MS = 2_000;
+// The runner's 2 s cleanup bound plus room for the last poll.
+const CLEANUP_WAIT_MS = 3_000;
+const INITIALIZE = { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} };
+const RATE_LIMITS_READ = { jsonrpc: '2.0', id: 2, method: 'account/rateLimits/read', params: {} };
+const FIXTURE_DIR = path.join(findRepoRoot(), 'test', 'fixtures', 'codex');
+const FIXTURE_FILE = path.join(FIXTURE_DIR, 'app-server-ratelimits.json');
+
+interface Fixture {
+  readonly rateLimits: { readonly primary: unknown; readonly secondary: unknown };
+}
+
+const FIXTURE = JSON.parse(fs.readFileSync(FIXTURE_FILE, 'utf8')) as Fixture;
 
 let root = '';
 let guard: GuardedSpawn | undefined;
@@ -103,6 +138,76 @@ async function settle<T>(pending: Promise<T>): Promise<{ value: T } | { error: u
 function assertAbortError(outcome: { value: unknown } | { error: unknown }): void {
   assert.ok('error' in outcome, 'expected a rejection');
   assert.equal((outcome.error as Error).name, 'AbortError');
+}
+
+function childPid(entry: GuardedChild): number | undefined {
+  const line = logLines(entry).find((candidate) => candidate.startsWith('child '));
+  return line === undefined ? undefined : Number(line.slice('child '.length));
+}
+
+function ownChild(fake: GuardedSpawn): GuardedChild | undefined {
+  return fake.children.find((entry) => entry.requested === 'codex');
+}
+
+interface Cleanup {
+  readonly observer: CodexChildObserver;
+  readonly reports: CodexChildCleanup[];
+  // For each report: whether the harness had already seen the runner's evidence.
+  readonly evidence: boolean[];
+}
+
+function observeCleanup(fake: GuardedSpawn): Cleanup {
+  const reports: CodexChildCleanup[] = [];
+  const evidence: boolean[] = [];
+  const observer: CodexChildObserver = {
+    cleanup(value) {
+      reports.push(value);
+      const own = ownChild(fake);
+      evidence.push(own !== undefined && cleanupEvidenceSeen(fake, own));
+    },
+  };
+  return { observer, reports, evidence };
+}
+
+function cleanupEnded(cleanup: Cleanup): boolean {
+  return cleanup.reports.includes('confirmed') || cleanup.reports.includes('unconfirmed');
+}
+
+function probeThrough(fake: GuardedSpawn, cleanup: Cleanup, timeoutMs = 60_000) {
+  return new CodexAppServerProbe({
+    extensionVersion: '1.2.3',
+    timeoutMs,
+    cwd: root,
+    runner: (probeRequest) =>
+      runGuardedExchange(
+        { ...probeRequest, env: { PATH: root, HOME: root }, cwd: root },
+        fake,
+        cleanup.observer,
+      ),
+  });
+}
+
+// A codex process TokenGauge did not start, e.g. the user's own session: in
+// its own process group where the OS has them, as the runner's starts are.
+function startUnrelated(fake: GuardedSpawn, file: string): GuardedChild {
+  fake.spawn(file, ['app-server'], appServerSpawnOptions(root, { PATH: root, HOME: root }));
+  const started = fake.children.at(-1);
+  assert.ok(started !== undefined && started.requested === file);
+  return started;
+}
+
+function assertSpared(fake: GuardedSpawn, unrelated: GuardedChild): void {
+  const pid = unrelated.pid;
+  assert.ok(pid !== undefined);
+  assert.equal(unrelated.isClosed(), false, 'an unrelated codex process must survive');
+  assert.ok(isAlive(pid), 'an unrelated codex process must survive');
+  const targets = fake.signals.map((call) => call.target);
+  assert.ok(!targets.includes(pid) && !targets.includes(-pid), 'an unrelated pid was signalled');
+}
+
+async function endUnrelated(unrelated: GuardedChild): Promise<void> {
+  unrelated.child.kill('SIGKILL');
+  await unrelated.closed;
 }
 
 async function boundedOnce(emitter: NodeJS.EventEmitter, event: string): Promise<boolean> {
@@ -210,12 +315,11 @@ suite('Codex process lifecycle — guarded Node fakes', () => {
       paths: { [unrelatedPath]: { kind: 'app-server', behaviour: 'stdin-deaf' } },
     });
     // A codex process TokenGauge did not start (e.g. the user's own session).
-    const unrelatedChild = fake.spawn(unrelatedPath, ['app-server'], {
-      shell: false,
-      env: { PATH: root, HOME: root },
-      stdio: ['pipe', 'pipe', 'pipe'],
-      cwd: root,
-    });
+    const unrelatedChild = fake.spawn(
+      unrelatedPath,
+      ['app-server'],
+      appServerSpawnOptions(root, { PATH: root, HOME: root }),
+    );
     const controller = new AbortController();
     const probe = new CodexAppServerProbe({
       extensionVersion: '1.2.3',
@@ -335,5 +439,271 @@ suite('Codex process lifecycle — guarded Node fakes', () => {
       'nothing may be written to a child that started after the abort',
     );
     assert.deepEqual(fake.starts, [{ requested: 'codex', mapped: 'fake-app-server' }]);
+  });
+
+  // The published Codex launcher starts the native binary as its own child. The
+  // native fake ignores its input, so closing stdin cannot end it: only the
+  // signal to the probe's process group can.
+  test(LIFECYCLE_TEST_TITLES[7], async () => {
+    const unrelatedPath = fakeCodexPath(path.join(root, 'other'));
+    const fake = makeGuard({
+      codex: { kind: 'launcher', mode: 'wait', childBehaviour: 'stdin-deaf' },
+      paths: { [unrelatedPath]: { kind: 'app-server', behaviour: 'stdin-deaf' } },
+    });
+    const unrelated = startUnrelated(fake, unrelatedPath);
+    const cleanup = observeCleanup(fake);
+    const controller = new AbortController();
+    const pending = settle(probeThrough(fake, cleanup).run(controller.signal));
+    // Mid-exchange: initialize is written and its reply awaited.
+    const ready = await waitFor(() => {
+      const own = ownChild(fake);
+      if (own === undefined || own.stdinWrites() === 0) return false;
+      const native = childPid(own);
+      return native !== undefined && logLines(own).includes(`pid ${native}`);
+    });
+    assert.ok(ready, 'the native child never started or initialize was never written');
+    const own = ownChild(fake);
+    assert.ok(own !== undefined && own.mapped === 'fake-launcher');
+    const nativePid = childPid(own);
+    assert.ok(nativePid !== undefined && nativePid !== own.pid);
+
+    controller.abort();
+    const atAbort = [...cleanup.reports];
+    assertAbortError(await pending);
+    assert.deepEqual(atAbort, ['pending'], 'pending at the termination request, nothing more');
+    assert.ok(await waitFor(() => own.isClosed()), 'the launcher never closed');
+    assert.ok(await waitFor(() => !isAlive(nativePid)), "the launcher's native child survived");
+    assert.ok(await waitFor(() => cleanupEnded(cleanup), CLEANUP_WAIT_MS));
+
+    assert.deepEqual(cleanup.reports, ['pending', 'confirmed']);
+    assert.deepEqual(cleanup.evidence, [false, true], 'confirmed only after the evidence was seen');
+    assert.equal(terminationSignals(fake).length, 1);
+    assertSpared(fake, unrelated);
+    await endUnrelated(unrelated);
+  });
+
+  test(LIFECYCLE_TEST_TITLES[8], async () => {
+    const unrelatedPath = fakeCodexPath(path.join(root, 'other'));
+    const fake = makeGuard({
+      codex: { kind: 'launcher', mode: 'exit-first', childBehaviour: 'stdin-deaf' },
+      paths: { [unrelatedPath]: { kind: 'app-server', behaviour: 'stdin-deaf' } },
+    });
+    const unrelated = startUnrelated(fake, unrelatedPath);
+    const cleanup = observeCleanup(fake);
+    const controller = new AbortController();
+    const result = await runGuardedExchange(
+      request({ timeoutMs: 60_000, signal: controller.signal }),
+      fake,
+      cleanup.observer,
+    );
+    assert.equal(result.found, true);
+    const own = ownChild(fake);
+    assert.ok(own !== undefined);
+    const launched = await waitFor(() => childPid(own) !== undefined);
+    assert.ok(launched, 'the launcher never started a child');
+    const nativePid = childPid(own);
+    assert.ok(nativePid !== undefined);
+
+    // Nothing cancels: the launcher's own exit ends the exchange.
+    assert.ok(await waitFor(() => cleanupEnded(cleanup), CLEANUP_WAIT_MS));
+    assert.ok(await waitFor(() => !isAlive(nativePid)), "the launcher's native child survived");
+    assert.ok(await waitFor(() => own.isClosed()), 'the launcher never closed');
+
+    assert.deepEqual(cleanup.reports, ['pending', 'confirmed']);
+    assert.deepEqual(cleanup.evidence, [false, true]);
+    const sweeps = terminationSignals(fake);
+    assert.equal(sweeps.length, 1, 'one sweep after the leader exited');
+    assert.ok(own.pid !== undefined && Math.abs(sweeps[0].target) === own.pid);
+    controller.abort();
+    assert.equal(terminationSignals(fake).length, 1, 'a later abort signals nothing');
+    assertSpared(fake, unrelated);
+    await endUnrelated(unrelated);
+  });
+
+  test(LIFECYCLE_TEST_TITLES[9], async () => {
+    const fake = makeGuard({ codex: { kind: 'app-server', behaviour: 'stdin-deaf' } });
+    const cleanup = observeCleanup(fake);
+    const controller = new AbortController();
+    const timeoutMs = 50;
+    const result = await runGuardedExchange(
+      request({ timeoutMs, signal: controller.signal }),
+      fake,
+      cleanup.observer,
+    );
+    assert.equal(result.found, true);
+
+    controller.abort();
+    result.kill();
+    // Past the point where the watchdog (2 x timeoutMs) would have fired.
+    await new Promise((resolve) => setTimeout(resolve, timeoutMs * 4));
+    assert.ok(await waitFor(() => cleanupEnded(cleanup), CLEANUP_WAIT_MS));
+
+    const own = ownChild(fake);
+    assert.ok(own !== undefined && own.pid !== undefined);
+    const sent = terminationSignals(fake);
+    assert.equal(sent.length, 1, sent.map((call) => `${call.via} ${call.target}`).join(', '));
+    assert.equal(Math.abs(sent[0].target), own.pid);
+    assert.deepEqual(cleanup.reports, ['pending', 'confirmed']);
+    await own.closed;
+  });
+
+  test(LIFECYCLE_TEST_TITLES[10], async () => {
+    const fake = makeGuard({ codex: { kind: 'app-server', behaviour: 'reply' } });
+    const cleanup = observeCleanup(fake);
+    const controller = new AbortController();
+    const outcome = await probeThrough(fake, cleanup).run(controller.signal);
+    assert.equal(outcome.ok, true);
+    assert.ok(await waitFor(() => cleanupEnded(cleanup), CLEANUP_WAIT_MS));
+    const own = ownChild(fake);
+    assert.ok(own !== undefined);
+    await own.closed;
+    const sentBefore = terminationSignals(fake).length;
+
+    controller.abort();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(sentBefore, 1, 'the finished exchange ended its child once');
+    assert.equal(terminationSignals(fake).length, sentBefore, 'the late abort signalled again');
+    assert.deepEqual(cleanup.reports, ['pending', 'confirmed']);
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  });
+
+  test(LIFECYCLE_TEST_TITLES[11], async () => {
+    const fake = makeGuard({ codex: { kind: 'enoent' } });
+    const cleanup = observeCleanup(fake);
+    const result = await runGuardedExchange(request(), fake, cleanup.observer);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(result.found, false);
+    assert.deepEqual(cleanup.reports, ['not_started']);
+    assert.deepEqual(fake.signals, []);
+    assert.deepEqual(fake.starts, [{ requested: 'codex', mapped: 'enoent' }]);
+  });
+
+  test(LIFECYCLE_TEST_TITLES[12], async () => {
+    const fake = makeGuard({ codex: { kind: 'app-server', behaviour: 'reply' } });
+    const cleanup = observeCleanup(fake);
+    const controller = new AbortController();
+    const outcome = await probeThrough(fake, cleanup).run(controller.signal);
+
+    assert.equal(outcome.ok, true);
+    if (!outcome.ok) return;
+    assert.equal(outcome.stage, 'completed');
+    assert.deepEqual(outcome.primary, FIXTURE.rateLimits.primary);
+    assert.deepEqual(outcome.secondary, FIXTURE.rateLimits.secondary);
+    assert.equal(outcome.planType, 'plus');
+    assert.ok(outcome.codexVersion.includes('0.137.0'));
+    assert.ok(await waitFor(() => cleanupEnded(cleanup), CLEANUP_WAIT_MS));
+    assert.deepEqual(cleanup.reports, ['pending', 'confirmed']);
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+    await fake.children[0].closed;
+  });
+
+  for (const [index, behaviour, reason] of [
+    [13, 'hang-ratelimits', 'codex_probe_timeout'],
+    [14, 'drift', 'codex_protocol_drift'],
+  ] as const) {
+    test(LIFECYCLE_TEST_TITLES[index], async () => {
+      const unrelatedPath = fakeCodexPath(path.join(root, 'other'));
+      const fake = makeGuard({
+        codex: { kind: 'app-server', behaviour },
+        paths: { [unrelatedPath]: { kind: 'app-server', behaviour: 'stdin-deaf' } },
+      });
+      const unrelated = startUnrelated(fake, unrelatedPath);
+      const cleanup = observeCleanup(fake);
+      const outcome = await probeThrough(fake, cleanup, 500).run(new AbortController().signal);
+
+      assert.equal(outcome.ok, false);
+      if (outcome.ok) return;
+      assert.equal(outcome.reason, reason);
+      const own = ownChild(fake);
+      assert.ok(own !== undefined);
+      const pid = loggedPid(own);
+      assert.ok(pid !== undefined);
+      assert.ok(await waitFor(() => cleanupEnded(cleanup), CLEANUP_WAIT_MS));
+      await own.closed;
+      assert.ok(await waitFor(() => !isAlive(pid)), 'the probe child survived');
+      assert.deepEqual(cleanup.reports, ['pending', 'confirmed']);
+      assertSpared(fake, unrelated);
+      await endUnrelated(unrelated);
+    });
+  }
+
+  // Counted at the child's stdin itself, so a write the runner merely attempts
+  // after the abort is caught even though a killed child could not log it.
+  test(LIFECYCLE_TEST_TITLES[15], async () => {
+    const fake = makeGuard({ codex: { kind: 'app-server', behaviour: 'hang-initialize' } });
+    const cleanup = observeCleanup(fake);
+    const controller = new AbortController();
+    const result = await runGuardedExchange(
+      request({ timeoutMs: 60_000, signal: controller.signal }),
+      fake,
+      cleanup.observer,
+    );
+    assert.ok(result.exchange !== null);
+    const [own] = fake.children;
+    const stdin = own.child.stdin;
+    assert.ok(stdin !== null);
+    result.exchange.writeLine(INITIALIZE);
+    assert.ok(await waitFor(() => logLines(own).includes('method initialize')));
+    assert.equal(own.stdinWrites(), 1);
+
+    controller.abort();
+    assert.equal(stdin.destroyed, true, 'stdin must be closed on release');
+    result.exchange.writeLine(RATE_LIMITS_READ);
+    result.exchange.writeLine(RATE_LIMITS_READ);
+    assert.equal(own.stdinWrites(), 1, 'a write was attempted through the cancelled exchange');
+
+    await own.closed;
+    const methods = logLines(own).filter((line) => line.startsWith('method '));
+    assert.deepEqual(methods, ['method initialize']);
+    assert.ok(await waitFor(() => cleanupEnded(cleanup), CLEANUP_WAIT_MS));
+    assert.deepEqual(cleanup.reports, ['pending', 'confirmed']);
+  });
+
+  test(LIFECYCLE_TEST_TITLES[16], async () => {
+    const shell = fakeShellPath(root);
+    const fake = makeGuard({
+      codex: { kind: 'enoent' },
+      shell: { path: shell, behaviour: 'hang' },
+    });
+    const cleanup = observeCleanup(fake);
+    const controller = new AbortController();
+    const pending = settle(
+      runGuardedExchange(
+        request({
+          env: { PATH: root, HOME: root, SHELL: shell },
+          timeoutMs: 60_000,
+          signal: controller.signal,
+        }),
+        fake,
+        cleanup.observer,
+      ),
+    );
+    const shellReady = await waitFor(() => {
+      const started = fake.children[0];
+      return started !== undefined && loggedPid(started) !== undefined;
+    });
+    assert.ok(shellReady, 'the login-shell lookup never started');
+
+    controller.abort();
+    assertAbortError(await pending);
+    const [lookup] = fake.children;
+    await lookup.closed;
+
+    assert.equal(lookup.mapped, 'fake-login-shell');
+    assert.equal(lookup.detached, undefined, 'the login shell must not lead its own group');
+    assert.deepEqual(
+      fake.signals.filter((call) => call.via === 'deps'),
+      [],
+      'no pid or group signal for the lookup',
+    );
+    assert.deepEqual(
+      terminationSignals(fake).map((call) => call.target),
+      [lookup.pid],
+    );
+    // Only the extension-PATH miss reaches the observer; the lookup never does.
+    assert.deepEqual(cleanup.reports, ['not_started']);
+    assert.equal(fake.children.length, 1, 'codex is never started');
   });
 });
