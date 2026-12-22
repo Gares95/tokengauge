@@ -1,5 +1,9 @@
 // Stands in for `codex app-server` in tests. The guarded test spawn starts it
-// only as `process.execPath` with this file. argv: <behaviour> <log path>.
+// only as `process.execPath` with this file. argv: <behaviour> <log path>
+// [<window> <used percent> <reset epoch seconds>]..., where <window> is
+// `primary` (5 hours) or `secondary` (weekly). Windows are accepted only with
+// `reply`; given any, the reply carries exactly those windows instead of the
+// fixture's, so a window left out is omitted from the reply.
 // The log holds only this process's pid and the method names it received.
 
 const fs = require('node:fs');
@@ -17,9 +21,28 @@ const BEHAVIOURS = new Set([
   'out-of-range-reset',
 ]);
 
-const [behaviour, logPath] = process.argv.slice(2);
+const [behaviour, logPath, ...windowArgs] = process.argv.slice(2);
 const fixtureFile = path.join(__dirname, 'app-server-ratelimits.json');
 const fixture = JSON.parse(fs.readFileSync(fixtureFile, 'utf8'));
+
+const WINDOW_MINUTES = { primary: 300, secondary: 10080 };
+
+// undefined when the arguments are malformed: the process then exits 2.
+function parseWindows(args) {
+  if (args.length % 3 !== 0) return undefined;
+  const windows = {};
+  for (let i = 0; i < args.length; i += 3) {
+    const [name, used, reset] = args.slice(i, i + 3);
+    const usedPercent = Number(used);
+    const resetsAt = Number(reset);
+    if (!Object.hasOwn(WINDOW_MINUTES, name) || Object.hasOwn(windows, name)) return undefined;
+    if (!Number.isInteger(usedPercent) || !Number.isInteger(resetsAt)) return undefined;
+    windows[name] = { usedPercent, windowDurationMins: WINDOW_MINUTES[name], resetsAt };
+  }
+  return windows;
+}
+
+const windows = parseWindows(windowArgs);
 
 // A valid epoch-seconds integer whose millisecond date lies beyond the largest
 // date JavaScript can represent (8.64e15 ms).
@@ -30,6 +53,10 @@ function withOutOfRangeReset(limits) {
 }
 
 function rateLimitsResult() {
+  if (windowArgs.length > 0) {
+    const limits = { limitId: 'codex', ...windows, planType: 'plus', rateLimitReachedType: null };
+    return { rateLimits: limits, rateLimitsByLimitId: { codex: { limitId: 'codex', ...windows } } };
+  }
   if (behaviour !== 'out-of-range-reset') {
     return { rateLimits: fixture.rateLimits, rateLimitsByLimitId: fixture.rateLimitsByLimitId };
   }
@@ -103,7 +130,9 @@ function serve() {
   });
 }
 
-if (!BEHAVIOURS.has(behaviour) || typeof logPath !== 'string') {
+const windowsAllowed = windowArgs.length === 0 || (behaviour === 'reply' && windows !== undefined);
+
+if (!BEHAVIOURS.has(behaviour) || typeof logPath !== 'string' || !windowsAllowed) {
   process.exitCode = 2;
 } else {
   log(`pid ${process.pid}`);

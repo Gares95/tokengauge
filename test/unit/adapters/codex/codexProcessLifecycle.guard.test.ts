@@ -2,7 +2,8 @@
 // returns before its guarded start, and when any test could reach the runner
 // or the production probe run without the guarded spawn, or enable the probe
 // in an integration test. The only Codex lifecycle files allowed a skip are the
-// POSIX-only ones listed below, and the process-group file only on win32.
+// POSIX-only ones listed below, and the process-group file only on win32. The
+// real-process freshness sequences must all run, unskipped, on every platform.
 
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -31,9 +32,12 @@ const POSIX_ONLY_FILES = [
   'test/unit/adapters/codex/spawnCodexAppServer-stdio.test.ts',
   PROCESS_GROUP_SOURCE,
 ];
+const FRESHNESS_SOURCE = 'test/unit/cockpit/CockpitRuntime.cdx1209.process.test.ts';
+const FRESHNESS_COMPILED = 'CockpitRuntime.cdx1209.process.test.js';
 const LIFECYCLE_TEST_FILES = [
   'test/unit/cockpit/codexProbeLifecycle.test.ts',
   'test/unit/cockpit/CockpitRuntime.codex.test.ts',
+  FRESHNESS_SOURCE,
 ];
 const PLATFORM_SKIP = "if (process.platform === 'win32') this.skip();";
 
@@ -46,6 +50,13 @@ interface LifecycleTitles {
 // the file being loaded when it is defined, and this file loads first.
 function lifecycleTitles(): LifecycleTitles {
   return require('./codexProcessLifecycle.test') as LifecycleTitles;
+}
+
+function freshnessTitles(): readonly string[] {
+  const loaded = require('../../cockpit/CockpitRuntime.cdx1209.process.test') as {
+    readonly CDX1209_TEST_TITLES: readonly string[];
+  };
+  return loaded.CDX1209_TEST_TITLES;
 }
 
 function processGroupTitles(): readonly string[] {
@@ -97,6 +108,8 @@ suiteTeardown(function () {
   const { LIFECYCLE_TEST_TITLES, ZERO_START_TITLES } = lifecycleTitles();
   const source = fs.readFileSync(path.join(findRepoRoot(), LIFECYCLE_SOURCE), 'utf8');
   const groupTitles = processGroupTitles();
+  const freshness = freshnessTitles();
+  const freshnessSource = fs.readFileSync(path.join(findRepoRoot(), FRESHNESS_SOURCE), 'utf8');
   // On Windows the process-group suite skips by platform; everywhere else every
   // one of its tests must have run and started a guarded process.
   const groupProblems = OWNS_PROCESS_GROUPS
@@ -113,6 +126,9 @@ suiteTeardown(function () {
       zeroStartTitles: ZERO_START_TITLES,
     }),
     ...groupProblems,
+    ...findSuiteViolations(root, { file: FRESHNESS_COMPILED, titles: freshness }),
+    ...findSourceViolations(freshnessSource).map((problem) => `${FRESHNESS_SOURCE} ${problem}`),
+    ...findStartViolations(startRegistry, { titles: freshness, zeroStartTitles: [] }),
   ];
   assert.deepEqual(problems, [], `lifecycle guard: ${problems.join('; ')}`);
 });

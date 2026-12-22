@@ -55,9 +55,24 @@ export type FakeLauncherMode = 'wait' | 'exit-first' | 'deaf-child';
 
 export type FakeShellBehaviour = `print ${string}` | 'empty' | 'invalid' | 'hang';
 
+// One rate-limit window of a `reply` fake: used percent and reset, in epoch seconds.
+export interface FakeReplyWindow {
+  readonly usedPercent: number;
+  readonly resetsAt: number;
+}
+
+// The windows a `reply` fake answers with instead of the fixture's; a window
+// left out is omitted from the reply.
+export interface FakeReply {
+  readonly primary?: FakeReplyWindow;
+  readonly secondary?: FakeReplyWindow;
+}
+
 export interface PlannedAppServer {
   readonly kind: 'app-server';
   readonly behaviour: FakeAppServerBehaviour;
+  // Only with `reply`.
+  readonly reply?: FakeReply;
 }
 
 export interface PlannedLauncher {
@@ -93,6 +108,9 @@ export interface PassThroughEntry {
 export interface GuardPlan {
   // What a request for exactly `codex` with `['app-server']` becomes.
   readonly codex?: PlannedStart;
+  // Instead of `codex`: what each successive request for exactly `codex`
+  // becomes, in order. A request past the end is refused.
+  readonly codexStarts?: readonly PlannedStart[];
   // Absolute app-server paths inside the root, as a resolver would find them.
   readonly paths?: Readonly<Record<string, PlannedStart>>;
   readonly shell?: PlannedShell;
@@ -424,6 +442,15 @@ function isInside(root: string, candidate: string): boolean {
   return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
+function replyArgs(reply: FakeReply | undefined): string[] {
+  const args: string[] = [];
+  for (const name of ['primary', 'secondary'] as const) {
+    const window = reply?.[name];
+    if (window !== undefined) args.push(name, String(window.usedPercent), String(window.resetsAt));
+  }
+  return args;
+}
+
 function writePlaceholder(file: string): void {
   if (fs.existsSync(file)) return;
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -520,6 +547,16 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
   const children: GuardedChild[] = [];
   const signals: GuardedSignal[] = [];
   const passThrough = acceptedPassThrough(plan.passThrough ?? [], root, currentTest, violations);
+  if (plan.codex !== undefined && plan.codexStarts !== undefined) {
+    throw new Error('guarded spawn: plan both codex and codexStarts');
+  }
+  const planned = [plan.codex, ...(plan.codexStarts ?? []), ...Object.values(plan.paths ?? {})];
+  for (const entry of planned) {
+    if (entry?.kind === 'app-server' && entry.reply !== undefined && entry.behaviour !== 'reply') {
+      throw new Error(`guarded spawn: reply windows planned for ${entry.behaviour}`);
+    }
+  }
+  let codexRequests = 0;
 
   for (const file of Object.keys(plan.paths ?? {})) {
     if (!path.isAbsolute(file) || !isInside(root, file)) {
@@ -714,7 +751,11 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
       return missingExecutable(requested, args);
     }
     if (entry.kind === 'app-server') {
-      const fixtureArgs = (logPath: string) => [entry.behaviour, logPath];
+      const fixtureArgs = (logPath: string) => [
+        entry.behaviour,
+        logPath,
+        ...replyArgs(entry.reply),
+      ];
       return startFixture(requested, 'fake-app-server', fixtureArgs, checked, () => ({}));
     }
     const fixtureArgs = (logPath: string) => [entry.mode, logPath, entry.childBehaviour];
@@ -727,8 +768,10 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
     spawnOptions?: childProcess.SpawnOptions,
   ): childProcess.ChildProcess => {
     if (command === 'codex') {
-      if (plan.codex === undefined) return refuse('codex: no planned start');
-      return startPlanned(command, plan.codex, args, spawnOptions);
+      const planned = plan.codexStarts?.[codexRequests] ?? plan.codex;
+      codexRequests += 1;
+      if (planned === undefined) return refuse('codex: no planned start');
+      return startPlanned(command, planned, args, spawnOptions);
     }
     const entry = passThrough.find((candidate) => candidate.path === command);
     if (entry !== undefined) return startPassThrough(command, entry, args, spawnOptions);
