@@ -279,6 +279,7 @@ function codexPipeline(
     },
     diagnostics: { record: () => {} },
     now: () => new Date(clockMs),
+    monotonicNowMs: () => clockMs,
     setIntervalFn: () => ({}),
     clearIntervalFn: () => {},
   });

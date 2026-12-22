@@ -119,6 +119,7 @@ export interface NativeStatusRefreshLoopOptions {
   readonly post?: (viewModels: GaugeCardViewModel[]) => void;
   readonly diagnostics?: CockpitRefreshDiagnosticsLike;
   readonly now?: () => Date;
+  readonly monotonicNowMs?: () => number;
   readonly setIntervalFn?: (fn: () => void, ms: number) => unknown;
   readonly clearIntervalFn?: (handle: unknown) => void;
   readonly debounceMs?: number;
@@ -181,6 +182,7 @@ export function createNativeStatusRefreshLoop(
   const statFile = options.statFile ?? defaultStatFile;
   const buildViewModels = options.buildViewModels ?? defaultBuildViewModels;
   const now = options.now ?? ((): Date => new Date());
+  const monotonicNowMs = options.monotonicNowMs ?? ((): number => performance.now());
   const setIntervalFn =
     options.setIntervalFn ?? ((fn: () => void, ms: number): unknown => setInterval(fn, ms));
   const clearIntervalFn =
@@ -199,7 +201,9 @@ export function createNativeStatusRefreshLoop(
   // Serialize refresh executions on a promise chain (ClaudeCodeAdapter pattern)
   // so overlapping triggers never interleave their gather/build/post.
   let refreshChain: Promise<void> = Promise.resolve();
-  let lastProbeAt = 0;
+  // The floor uses elapsed time so a wall-clock step can neither suspend nor speed
+  // up background probing; evidence and reset windows stay on the wall clock.
+  let lastProbeAt: number | undefined;
   // A newly-created enabled loop represents activation/rebuild/opt-in. Its
   // first refresh must perform a fresh Codex probe and must not inherit a
   // previous process-local cadence floor.
@@ -233,7 +237,7 @@ export function createNativeStatusRefreshLoop(
     if (!options.probeEnabled || options.runProbe === undefined) return false;
     if (trigger === 'manual') return true;
     if (forceProbeOnNextEnabledRefresh) return true;
-    return now().getTime() - lastProbeAt >= PROBE_MIN_INTERVAL_MS;
+    return lastProbeAt === undefined || monotonicNowMs() - lastProbeAt >= PROBE_MIN_INTERVAL_MS;
   }
 
   // TOTAL by construction: this function must NEVER reject
@@ -268,7 +272,7 @@ export function createNativeStatusRefreshLoop(
       manualRefreshForcedProbe = willProbe;
     }
     if (willProbe && options.runProbe !== undefined) {
-      lastProbeAt = now().getTime();
+      lastProbeAt = monotonicNowMs();
       forceProbeOnNextEnabledRefresh = false;
       try {
         probeCandidates = await options.runProbe(lifetime.signal);

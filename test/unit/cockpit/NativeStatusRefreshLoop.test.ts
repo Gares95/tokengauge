@@ -376,6 +376,7 @@ suite('NativeStatusRefreshLoop — poll, probe cadence, pipeline', () => {
     const loop = createNativeStatusRefreshLoop(
       baseOptions({
         now: clock.now,
+        monotonicNowMs: () => clock.now().getTime(),
         statFile: async () => ({ isDirectory: () => false }),
         watcherFactory: (): CockpitWatcherLike => new FakeWatcher(),
         setIntervalFn: timers.setIntervalFn,
@@ -1014,6 +1015,7 @@ suite('NativeStatusRefreshLoop × CodexProbeRetentionGate cadence', () => {
     timers: ReturnType<typeof fakeTimers>;
     probeEnabled?: boolean;
     onProbe?: () => void;
+    monotonicNowMs?: () => number;
   }) {
     const gate = createCodexProbeRetentionGate({
       probeEnabled: opts.probeEnabled ?? true,
@@ -1023,6 +1025,7 @@ suite('NativeStatusRefreshLoop × CodexProbeRetentionGate cadence', () => {
     return createNativeStatusRefreshLoop(
       baseOptions({
         now: opts.clock.now,
+        monotonicNowMs: opts.monotonicNowMs,
         statFile: async () => ({ isDirectory: () => false }),
         watcherFactory: (): CockpitWatcherLike => new FakeWatcher(),
         setIntervalFn: opts.timers.setIntervalFn,
@@ -1115,6 +1118,7 @@ suite('NativeStatusRefreshLoop × CodexProbeRetentionGate cadence', () => {
     const posts: GaugeCardViewModel[][] = [];
     const loop = buildLoop({
       clock,
+      monotonicNowMs: () => clock.now().getTime(),
       timers,
       posts,
       probeOutcomes: [
@@ -1143,6 +1147,7 @@ suite('NativeStatusRefreshLoop × CodexProbeRetentionGate cadence', () => {
     const posts: GaugeCardViewModel[][] = [];
     const loop = buildLoop({
       clock,
+      monotonicNowMs: () => clock.now().getTime(),
       timers,
       posts,
       probeOutcomes: [
@@ -1255,6 +1260,7 @@ suite('NativeStatusRefreshLoop × CodexProbeRetentionGate cadence', () => {
     const posts: GaugeCardViewModel[][] = [];
     const loop = buildLoop({
       clock,
+      monotonicNowMs: () => clock.now().getTime(),
       timers,
       posts,
       // The startup poll itself probes (lastProbeAt=0 < now−60s), so outcome #0 is
@@ -1319,6 +1325,7 @@ suite('NativeStatusRefreshLoop × CodexProbeRetentionGate cadence', () => {
     const posts: GaugeCardViewModel[][] = [];
     const loop = buildLoop({
       clock,
+      monotonicNowMs: () => clock.now().getTime(),
       timers,
       posts,
       // The startup probe yields the valid value; every later probe tick yields
@@ -1355,6 +1362,7 @@ suite('NativeStatusRefreshLoop × CodexProbeRetentionGate cadence', () => {
     };
     const loop = buildLoop({
       clock,
+      monotonicNowMs: () => clock.now().getTime(),
       timers,
       posts,
       // startup probe → valid; the next probe tick yields a failure blocker.
@@ -1393,6 +1401,7 @@ suite('NativeStatusRefreshLoop × CodexProbeRetentionGate cadence', () => {
     const loop = createNativeStatusRefreshLoop(
       baseOptions({
         now: clock.now,
+        monotonicNowMs: () => clock.now().getTime(),
         statFile: async () => ({ isDirectory: () => false }),
         watcherFactory: (): CockpitWatcherLike => new FakeWatcher(),
         setIntervalFn: timers.setIntervalFn,
@@ -2052,6 +2061,7 @@ suite('NativeStatusRefreshLoop — writer-anchored freshness through the real pi
         snapshotPaths: [EXACT_PATH],
         configuredAgents: ['claude-code'],
         now: clock.now,
+        monotonicNowMs: () => clock.now().getTime(),
         setIntervalFn: timers.setIntervalFn,
         clearIntervalFn: timers.clearIntervalFn,
         statFile: async () => ({ isDirectory: () => false }),

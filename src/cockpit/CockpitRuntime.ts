@@ -32,6 +32,7 @@ export interface CockpitRuntimeDeps {
   readonly post: (viewModels: GaugeCardViewModel[]) => void;
   readonly diagnostics: CockpitRefreshDiagnosticsLike;
   readonly now: () => Date;
+  readonly monotonicNowMs?: NativeStatusRefreshLoopOptions['monotonicNowMs'];
   readonly setIntervalFn?: NativeStatusRefreshLoopOptions['setIntervalFn'];
   readonly clearIntervalFn?: NativeStatusRefreshLoopOptions['clearIntervalFn'];
 }
@@ -107,6 +108,7 @@ export function createCockpitRuntime(deps: CockpitRuntimeDeps): CockpitRuntime {
     post: deps.post,
     diagnostics,
     now: deps.now,
+    monotonicNowMs: deps.monotonicNowMs,
     setIntervalFn: deps.setIntervalFn,
     clearIntervalFn: deps.clearIntervalFn,
   });
