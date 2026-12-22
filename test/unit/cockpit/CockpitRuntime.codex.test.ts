@@ -17,6 +17,7 @@ import * as retentionModule from '../../../src/cockpit/CodexProbeRetentionGate';
 import {
   buildGaugeCardViewModels,
   type GaugeCardViewModel,
+  primaryLimitWindow,
 } from '../../../src/cockpit/GaugeCardViewModel';
 import * as loopModule from '../../../src/cockpit/NativeStatusRefreshLoop';
 import type { CockpitFieldReason } from '../../../src/core/cockpit/CockpitState';
@@ -769,5 +770,200 @@ suite('Cockpit runtime — held Codex values stay anchored to their evidence', (
     assert.equal(oldDiag.lastAppliedReason, undefined, 'never codex_probe_failed');
     assert.equal(current.card.freshness, 'fresh');
     assert.equal(formatCockpitStatusBarText(current.cards), 'TG: Codex 30% weekly');
+  });
+});
+
+interface WindowAt {
+  readonly used: number;
+  readonly resetMs: number;
+}
+
+const SESSION_60: WindowAt = { used: 60, resetMs: NOW_MS + 5 * 3600 * SECOND };
+const WEEKLY_30: WindowAt = { used: 30, resetMs: NOW_MS + 3 * 86400 * SECOND };
+
+function codexWindows(atMs: number, session?: WindowAt, weekly?: WindowAt): SourceCandidate {
+  const field = (spec: WindowAt) => ({
+    usedPct: spec.used,
+    leftPct: 100 - spec.used,
+    resetsAt: new Date(spec.resetMs).toISOString(),
+  });
+  return {
+    sourceTier: 'codex_status_snapshot',
+    producedAtMs: atMs,
+    scope: { provider: 'openai', agent: 'codex' },
+    confidence: 'medium',
+    ...(session !== undefined ? { session: field(session) } : {}),
+    ...(weekly !== undefined ? { weekly: field(weekly) } : {}),
+    agentVersion: 'codex/0.137.0',
+  };
+}
+
+function lastKnownOf(candidate: SourceCandidate | undefined): unknown {
+  return candidate === undefined ? undefined : Reflect.get(candidate, 'lastKnown');
+}
+
+function tooltipLine(tick: CodexTick, prefix: string): string | undefined {
+  const lines = buildCockpitStatusTooltip(tick.cards).split('\n');
+  return lines.find((line) => line.startsWith(prefix));
+}
+
+function weeklyResetDuringFailure(): CodexPipeline {
+  const weeklyEndsSoon = { used: 30, resetMs: NOW_MS + 30 * SECOND };
+  return codexPipeline(
+    [
+      (t) => [codexWindows(t, SESSION_60, weeklyEndsSoon)],
+      (t) => [codexFailure('codex_probe_timeout', t)],
+    ],
+    NOW_MS,
+  );
+}
+
+function assertSessionLastKnown(tick: CodexTick, label: string): void {
+  assert.equal(tick.card.freshness, 'stale', `${label}: card state`);
+  assert.equal(tick.card.reason, 'native_status_stale', `${label}: card reason`);
+  assert.equal(tick.card.session.state, 'stale', `${label}: 5h gauge`);
+  assert.equal(tick.card.weekly.usedPct, undefined, `${label}: the reset weekly value`);
+  assert.equal(formatCockpitStatusBarText(tick.cards), 'TG: Codex 60% 5h (last known)', label);
+  assert.ok(tooltipLine(tick, '  5-hour: 60% used')?.endsWith(' (last known)'), label);
+  assert.equal(tick.candidate?.producedAtMs, NOW_MS, `${label}: original evidence time`);
+  assert.equal(lastKnownOf(tick.candidate), true, `${label}: marked on the candidate`);
+  assert.equal(tick.diag.lastStepRuleId, 'codex_retention_retained_degraded', label);
+  assert.equal(tick.diag.lastAppliedReason, 'codex_probe_temporarily_unavailable', label);
+}
+
+suite('Cockpit runtime — a window reset never hides a last-known Codex value', () => {
+  teardown(() => {
+    for (const runtime of runtimes.splice(0)) runtime.dispose();
+    for (const restore of restorers.splice(0).reverse()) restore();
+  });
+
+  test('A failed probe on the tick the weekly window resets keeps the held 5h value last known', async () => {
+    const pipeline = weeklyResetDuringFailure();
+    const before = await pipeline.tick(NOW_MS);
+    assert.equal(before.card.freshness, 'fresh');
+    assert.equal(formatCockpitStatusBarText(before.cards), 'TG: Codex 60% 5h');
+    assertSessionLastKnown(await pipeline.tick(NOW_MS + 60 * SECOND), 'failure tick');
+  });
+
+  test('The held 5h value stays last known on the no-probe polls after that failure', async () => {
+    const pipeline = weeklyResetDuringFailure();
+    await pipeline.tick(NOW_MS);
+    await pipeline.tick(NOW_MS + 60 * SECOND);
+    for (const seconds of [75, 90, 105]) {
+      const tick = await pipeline.tick(NOW_MS + seconds * SECOND);
+      assertSessionLastKnown(tick, `no-probe ${seconds} s`);
+    }
+    assert.equal(pipeline.probes(), 2, 'probes at 0 s and 60 s only');
+  });
+
+  test('An overdue held 5h value stays last known when the weekly window resets', async () => {
+    const weekly = { used: 30, resetMs: NOW_MS + 100 * SECOND };
+    const pipeline = codexPipeline(
+      [
+        (t) => [codexWindows(t, SESSION_60, weekly)],
+        (t) => [codexWindows(t, { ...SESSION_60, used: 50 }, weekly)],
+      ],
+      NOW_MS,
+    );
+    await pipeline.tick(NOW_MS);
+    const overdue = await pipeline.tick(NOW_MS + 130 * SECOND);
+    assert.equal(pipeline.probes(), 2, 'the 130 s poll probed and read a lower 5h value');
+    assert.equal(overdue.card.freshness, 'stale');
+    assert.equal(overdue.card.reason, 'native_status_stale');
+    assert.equal(overdue.card.weekly.usedPct, undefined);
+    assert.equal(formatCockpitStatusBarText(overdue.cards), 'TG: Codex 60% 5h (last known)');
+    assert.equal(overdue.candidate?.producedAtMs, NOW_MS);
+    assert.equal(lastKnownOf(overdue.candidate), true);
+    assert.equal(overdue.diag.lastStepRuleId, 'codex_retention_held_stale');
+    assert.equal(overdue.diag.lastAppliedReason, 'codex_probe_stale');
+  });
+
+  test('A last-known weekly value stays marked when the 5h window resets', async () => {
+    const sessionEndsSoon = { used: 60, resetMs: NOW_MS + 30 * SECOND };
+    const pipeline = codexPipeline(
+      [
+        (t) => [codexWindows(t, sessionEndsSoon, WEEKLY_30)],
+        (t) => [codexFailure('codex_probe_timeout', t)],
+      ],
+      NOW_MS,
+    );
+    await pipeline.tick(NOW_MS);
+    for (const seconds of [60, 75]) {
+      const tick = await pipeline.tick(NOW_MS + seconds * SECOND);
+      assert.equal(tick.card.freshness, 'unavailable', `${seconds} s: card state`);
+      assert.equal(tick.card.reason, 'native_window_reset_pending', `${seconds} s: card reason`);
+      assert.equal(formatCockpitStatusBarText(tick.cards), 'TG: Codex —', `${seconds} s`);
+      assert.equal(tooltipLine(tick, '  5-hour:'), undefined, `${seconds} s: no 5h line`);
+      assert.ok(tooltipLine(tick, '  Weekly: 30% used')?.endsWith(' (last known)'), `${seconds}`);
+      assert.equal(tick.card.weekly.state, 'stale', `${seconds} s: weekly gauge`);
+      assert.equal(tick.candidate?.producedAtMs, NOW_MS, `${seconds} s: original evidence time`);
+      assert.equal(lastKnownOf(tick.candidate), true, `${seconds} s: marked on the candidate`);
+    }
+  });
+
+  test('A degraded two-window card shows its weekly gauge stale', async () => {
+    const pipeline = codexPipeline(
+      [
+        (t) => [codexWindows(t, SESSION_60, WEEKLY_30)],
+        (t) => [codexFailure('codex_probe_timeout', t)],
+      ],
+      NOW_MS,
+    );
+    await pipeline.tick(NOW_MS);
+    const failed = await pipeline.tick(NOW_MS + 60 * SECOND);
+    assert.equal(failed.card.freshness, 'degraded');
+    assert.equal(failed.card.reason, 'codex_probe_temporarily_unavailable');
+    assert.equal(failed.card.session.state, 'degraded');
+    assert.equal(failed.card.weekly.state, 'stale');
+    assert.equal(failed.card.weekly.reason, 'native_status_stale');
+    assert.equal(formatCockpitStatusBarText(failed.cards), 'TG: Codex 60% 5h (last known)');
+  });
+
+  test('A weekly-only last-known value stays the degraded primary meter', async () => {
+    const pipeline = codexPipeline(
+      [
+        (t) => [codexWindows(t, undefined, WEEKLY_30)],
+        (t) => [codexFailure('codex_probe_timeout', t)],
+      ],
+      NOW_MS,
+    );
+    await pipeline.tick(NOW_MS);
+    const failed = await pipeline.tick(NOW_MS + 60 * SECOND);
+    assert.equal(failed.card.freshness, 'degraded');
+    assert.equal(failed.card.reason, 'codex_probe_temporarily_unavailable');
+    assert.equal(failed.card.session.usedPct, undefined);
+    assert.equal(failed.card.weekly.state, 'degraded');
+    assert.equal(failed.card.weekly.reason, 'codex_probe_temporarily_unavailable');
+    assert.equal(primaryLimitWindow(failed.card)?.kind, 'weekly');
+    assert.equal(formatCockpitStatusBarText(failed.cards), 'TG: Codex 30% weekly (last known)');
+  });
+
+  test('A confirmed 5h value stays fresh and unmarked when the weekly window resets', async () => {
+    const weeklyEndsSoon = { used: 30, resetMs: NOW_MS + 30 * SECOND };
+    const pipeline = codexPipeline([(t) => [codexWindows(t, SESSION_60, weeklyEndsSoon)]], NOW_MS);
+    await pipeline.tick(NOW_MS);
+    for (const seconds of [45, 60]) {
+      const tick = await pipeline.tick(NOW_MS + seconds * SECOND);
+      assert.equal(tick.card.freshness, 'fresh', `${seconds} s: card state`);
+      assert.equal(tick.card.reason, undefined, `${seconds} s: card reason`);
+      assert.equal(tick.card.session.state, 'fresh', `${seconds} s: 5h gauge`);
+      assert.equal(formatCockpitStatusBarText(tick.cards), 'TG: Codex 60% 5h', `${seconds} s`);
+      assert.equal(lastKnownOf(tick.candidate), undefined, `${seconds} s: no marker`);
+    }
+  });
+
+  test('The last-known marker never reaches a posted view model', async () => {
+    const pipeline = codexPipeline(
+      [
+        (t) => [codexWindows(t, SESSION_60, WEEKLY_30)],
+        (t) => [codexFailure('codex_probe_timeout', t)],
+      ],
+      NOW_MS,
+    );
+    await pipeline.tick(NOW_MS);
+    const failed = await pipeline.tick(NOW_MS + 60 * SECOND);
+    await pipeline.tick(NOW_MS + 75 * SECOND);
+    assert.equal(failed.card.freshness, 'degraded', 'a held value is last known');
+    assert.ok(!JSON.stringify(pipeline.posts).includes('lastKnown'));
   });
 });

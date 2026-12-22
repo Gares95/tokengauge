@@ -427,7 +427,7 @@ export function createCodexProbeRetentionGate(
       ...(producedAtMs !== undefined ? { producedAtMs } : {}),
       ...(session !== undefined ? { session } : {}),
       ...(weekly !== undefined ? { weekly } : {}),
-      ...(latched ? { unavailableReason: latchedReason } : {}),
+      ...(latched ? { unavailableReason: latchedReason, lastKnown: true as const } : {}),
     };
   }
 
