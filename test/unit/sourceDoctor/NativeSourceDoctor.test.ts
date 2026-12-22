@@ -1,8 +1,13 @@
 import * as assert from 'node:assert/strict';
+import { createCodexProbeAttemptRecorder } from '../../../src/adapters/codex/CodexProbeAttemptRecorder';
 import { buildNativeSourceDoctorReport } from '../../../src/core/sourceDoctor/NativeSourceDoctor';
 import { IdHasher } from '../../../src/security/IdHasher';
 
 const hasher = new IdHasher('test-salt-0123456789');
+
+// The attempt record before any probe ran, as the extension holds it at activation.
+const neverRun = () =>
+  createCodexProbeAttemptRecorder({ now: () => new Date('2026-09-03T12:00:00.000Z') }).snapshot();
 
 suite('Native Source Doctor — report builder', () => {
   test('Builds a provider-neutral report with host scope and both providers', () => {
@@ -29,13 +34,7 @@ suite('Native Source Doctor — report builder', () => {
         configuredProbeEnabled: false,
         effectiveProbeEnabled: false,
         effectiveScope: 'workspace',
-        lastProbeStage: 'idle',
-        lastProbeIoStage: 'none',
-        sawStderr: false,
-        stdoutChunks: 0,
-        exitBucket: 'none',
-        cliResolver: 'not_found',
-        cliResolverStage: 'nvm_not_found',
+        attempt: neverRun(),
       },
     });
 
@@ -62,15 +61,7 @@ suite('Native Source Doctor — host report builder', () => {
     remoteName: () => undefined,
     inspectClaudeSnapshotScope: () => undefined,
     inspectCodexProbeScope: () => undefined,
-    codexProbeState: () => ({
-      lastProbeStage: 'idle' as const,
-      lastProbeIoStage: 'none' as const,
-      sawStderr: false,
-      stdoutChunks: 0,
-      exitBucket: 'none' as const,
-      cliResolver: 'not_found' as const,
-      cliResolverStage: 'nvm_not_found' as const,
-    }),
+    codexProbeState: () => ({ attempt: neverRun() }),
     now: () => new Date('2026-09-03T12:00:00.000Z'),
     homedir: () => '/home/private-user',
     join: (...parts: string[]) => parts.join('/'),

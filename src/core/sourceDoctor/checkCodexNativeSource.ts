@@ -1,10 +1,4 @@
-import type {
-  CodexCliResolverLabel,
-  CodexCliResolverStage,
-  CodexProbeExitBucket,
-  CodexProbeIoStage,
-  CodexProbeStage,
-} from '../../adapters/codex/CodexAppServerProbe';
+import type { CodexProbeAttemptSnapshot } from '../../adapters/codex/CodexProbeAttemptRecorder';
 import type {
   CodexProbeRetentionDiagnosticsSnapshot,
   CodexWindowUsed,
@@ -12,6 +6,7 @@ import type {
 import type { CockpitLoopDiagnosticsSnapshot } from '../../cockpit/NativeStatusRefreshLoop';
 import type { CockpitFieldReason } from '../cockpit/CockpitState';
 import type {
+  NativeSourceDoctorFact,
   NativeSourceDoctorFinding,
   NativeSourceDoctorProviderReport,
   NativeSourceDoctorSettingsScope,
@@ -24,13 +19,8 @@ export interface CodexNativeSourceDoctorInput {
   readonly effectiveScope: NativeSourceDoctorSettingsScope;
   readonly loop?: CockpitLoopDiagnosticsSnapshot;
   readonly retention?: CodexProbeRetentionDiagnosticsSnapshot;
-  readonly lastProbeStage: CodexProbeStage;
-  readonly lastProbeIoStage: CodexProbeIoStage;
-  readonly sawStderr: boolean;
-  readonly stdoutChunks: number;
-  readonly exitBucket: CodexProbeExitBucket;
-  readonly cliResolver: CodexCliResolverLabel;
-  readonly cliResolverStage: CodexCliResolverStage;
+  // The same attempt record Cockpit Diagnostics renders.
+  readonly attempt: CodexProbeAttemptSnapshot;
 }
 
 function codexFailureAction(reason: CockpitFieldReason | undefined): string | undefined {
@@ -73,16 +63,32 @@ function reasonSeverity(
   return 'warning';
 }
 
-function stageSeverity(
-  stage: CodexProbeStage,
-  reason: CockpitFieldReason | undefined,
-): NativeSourceDoctorFinding['severity'] {
-  const fromReason = reasonSeverity(reason);
-  if (fromReason !== 'ok') return fromReason;
-  if (stage === 'completed' || stage === 'parsed' || stage === 'ratelimits_received') return 'ok';
-  if (stage === 'idle') return 'info';
-  if (stage === 'cli_not_found' || stage === 'no_stdio' || stage === 'run_threw') return 'warning';
-  return 'info';
+// How the attempt ended decides the stage finding; the retention reason only
+// feeds the retention finding. A cancellation is not a failure.
+function stageSeverity(attempt: CodexProbeAttemptSnapshot): NativeSourceDoctorFinding['severity'] {
+  switch (attempt.outcome) {
+    case 'succeeded':
+      return 'ok';
+    case 'failed':
+      return 'warning';
+    default:
+      return 'info';
+  }
+}
+
+// `value held` is false whenever the probe is off or the card hidden: an
+// earlier success never implies a value after consent is withdrawn.
+function attemptFacts(
+  attempt: CodexProbeAttemptSnapshot,
+  valueHeld: boolean,
+): NativeSourceDoctorFact[] {
+  return [
+    { name: 'attempt outcome', value: attempt.outcome },
+    { name: 'child cleanup', value: attempt.childCleanup },
+    { name: 'previous completed result', value: attempt.previousResult },
+    { name: 'previous completed age (s)', value: attempt.previousResultAgeSeconds ?? 'unknown' },
+    { name: 'value held', value: valueHeld },
+  ];
 }
 
 function retentionFinding(
@@ -123,6 +129,17 @@ function retentionFinding(
     const degradedByReason = reasonSeverityValue === 'warning' || reasonSeverityValue === 'blocked';
     const degradedByFreshness =
       retention.freshnessTier === 'retained' || retention.freshnessTier === 'stale';
+    if (retention.lastAppliedReason === 'native_window_reset_pending') {
+      return {
+        ruleId: 'doctor_codex_probe_stale',
+        severity: 'warning',
+        title: 'Codex usage window has reset',
+        message:
+          'The Codex usage window has reset, so no Codex value is shown until a probe reports the new window.',
+        action: codexFailureAction('codex_probe_stale'),
+        facts,
+      };
+    }
     if (
       retention.freshnessTier === 'stale' ||
       retention.lastAppliedReason === 'codex_probe_stale'
@@ -186,7 +203,10 @@ export function checkCodexNativeSource(
           message:
             'TokenGauge does not spawn the Codex app-server probe while the Codex card is hidden.',
           action: 'Use Configure Cockpit to show the Codex card before diagnosing Codex setup.',
-          facts: [{ name: 'configured probe setting', value: input.configuredProbeEnabled }],
+          facts: [
+            { name: 'configured probe setting', value: input.configuredProbeEnabled },
+            ...attemptFacts(input.attempt, false),
+          ],
         },
       ],
     };
@@ -205,12 +225,13 @@ export function checkCodexNativeSource(
       facts: [
         { name: 'configured probe setting', value: input.configuredProbeEnabled },
         { name: 'effective scope', value: input.effectiveScope },
+        ...attemptFacts(input.attempt, false),
       ],
     });
     return { provider: 'codex', displayName: 'Codex', visible: true, findings };
   }
 
-  const reason = input.retention?.lastAppliedReason;
+  const { attempt } = input;
   findings.push({
     ruleId: 'doctor_codex_probe_enabled',
     severity: 'ok',
@@ -225,18 +246,19 @@ export function checkCodexNativeSource(
   });
   findings.push({
     ruleId: 'doctor_codex_probe_stage',
-    severity: stageSeverity(input.lastProbeStage, reason),
+    severity: stageSeverity(attempt),
     title: 'Last Codex probe stage is available',
     message:
       'Closed stage labels identify where the last local app-server check stopped without exposing output.',
     facts: [
-      { name: 'probe stage', value: input.lastProbeStage },
-      { name: 'io stage', value: input.lastProbeIoStage },
-      { name: 'stderr seen', value: input.sawStderr },
-      { name: 'stdout chunks', value: input.stdoutChunks },
-      { name: 'child exit', value: input.exitBucket },
-      { name: 'cli resolver', value: input.cliResolver },
-      { name: 'cli resolver stage', value: input.cliResolverStage },
+      { name: 'probe stage', value: attempt.stage },
+      { name: 'io stage', value: attempt.ioStage },
+      { name: 'stderr seen', value: attempt.sawStderr },
+      { name: 'stdout chunks', value: attempt.stdoutChunks },
+      { name: 'child exit', value: attempt.exitBucket },
+      { name: 'cli resolver', value: attempt.cliResolver },
+      { name: 'cli resolver stage', value: attempt.cliResolverStage },
+      ...attemptFacts(attempt, input.retention?.hasLastKnownValid ?? false),
     ],
   });
   findings.push(retentionFinding(input.retention));

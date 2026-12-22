@@ -13,6 +13,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   type CodexProbeAttemptSnapshot,
+  codexProbeDiagnosticsLines,
   createCodexProbeAttemptRecorder,
 } from '../../../src/adapters/codex/CodexProbeAttemptRecorder';
 import * as claudeGateModule from '../../../src/cockpit/ClaudeSnapshotStabilityGate';
@@ -27,6 +28,8 @@ import {
 import * as loopModule from '../../../src/cockpit/NativeStatusRefreshLoop';
 import type { CockpitFieldReason } from '../../../src/core/cockpit/CockpitState';
 import type { SourceCandidate } from '../../../src/core/cockpit/SourcePriorityResolver';
+import { checkCodexNativeSource } from '../../../src/core/sourceDoctor/checkCodexNativeSource';
+import { renderNativeSourceDoctorReport } from '../../../src/core/sourceDoctor/renderNativeSourceDoctorReport';
 import {
   buildCockpitStatusTooltip,
   formatCockpitStatusBarText,
@@ -1091,6 +1094,59 @@ suite('Cockpit runtime — Codex probe attempt diagnostics', () => {
     assert.equal(after.outcome, 'cancelled');
     assert.equal(after.stage, 'ratelimits_sent');
     assert.equal(after.previousResult, 'succeeded');
+  });
+
+  test('DD-1 after a mid-probe dispose both diagnostics surfaces say cancelled, never spawn_attempted, and agree', async function () {
+    this.timeout(PROCESS_TEST_TIMEOUT_MS);
+    const valid = startGuard('reply');
+    const hanging = startGuard('hang-ratelimits');
+    const recorder = createCodexProbeAttemptRecorder({ now: () => new Date() });
+    const validRun = createGuardedProbeRun(valid, { ...atNow, recorder });
+    const hangingRun = createGuardedProbeRun(hanging, { ...atNow, recorder });
+    let attempts = 0;
+    const pipeline = codexPipeline([], NOW_MS, (signal) => {
+      attempts += 1;
+      return attempts === 1 ? validRun(signal) : hangingRun(signal);
+    });
+    await pipeline.tick(NOW_MS);
+
+    const refreshing = settled(pipeline.runtime.loop.refresh('manual'));
+    const waiting = await waitFor(() => childLog(hanging, 0).includes(RATE_LIMITS_LINE));
+    assert.ok(waiting, 'the second probe never reached account/rateLimits/read');
+    pipeline.runtime.dispose();
+    await hanging.children[0].closed;
+    const confirmed = await waitFor(() => recorder.snapshot().childCleanup === 'confirmed');
+    assert.ok(confirmed, 'the cancelled attempt never confirmed its cleanup');
+    await refreshing;
+
+    // Both surfaces are built from the same attempt and retention snapshots.
+    const attempt = recorder.snapshot();
+    const retention = pipeline.runtime.codexRetention.diagnosticsSnapshot();
+    const cockpit = codexProbeDiagnosticsLines(attempt).join('\n');
+    const doctor = renderNativeSourceDoctorReport({
+      generatedAtMs: NOW_MS,
+      host: { remoteKind: 'local', claudeSnapshotScope: 'default', codexProbeScope: 'user' },
+      providers: [
+        checkCodexNativeSource({
+          visible: true,
+          configuredProbeEnabled: true,
+          effectiveProbeEnabled: true,
+          effectiveScope: 'user',
+          loop: pipeline.runtime.loop.diagnosticsSnapshot(),
+          retention,
+          attempt,
+        }),
+      ],
+    }).body;
+
+    assert.match(cockpit, /^- codex probe attempt outcome: cancelled$/m);
+    assert.match(doctor, /^ {2}- attempt outcome: cancelled$/m);
+    assert.equal(cockpit.includes('spawn_attempted'), false, cockpit);
+    assert.equal(doctor.includes('spawn_attempted'), false, doctor);
+    assert.match(cockpit, /^- codex probe previous completed result: succeeded$/m);
+    assert.match(doctor, /^ {2}- previous completed result: succeeded$/m);
+    // Cockpit Diagnostics shows the retention gate's held flag; the Doctor's fact agrees.
+    assert.match(doctor, new RegExp(`^ {2}- value held: ${retention.hasLastKnownValid}$`, 'm'));
   });
 
   test('D-2 an abort before the child started reads idle, cancelled, cleanup not started', async function () {

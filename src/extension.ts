@@ -613,20 +613,11 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
               vscode.workspace
                 .getConfiguration('tokenGauge')
                 .inspect<boolean>('providers.codex.nativeStatusProbe'),
-            codexProbeState: () => {
-              const attempt = codexProbeAttempts.snapshot();
-              return {
-                loop: cockpitLoop?.diagnosticsSnapshot(),
-                retention: codexRetentionGate?.diagnosticsSnapshot(),
-                lastProbeStage: attempt.stage,
-                lastProbeIoStage: attempt.ioStage,
-                sawStderr: attempt.sawStderr,
-                stdoutChunks: attempt.stdoutChunks,
-                exitBucket: attempt.exitBucket,
-                cliResolver: attempt.cliResolver,
-                cliResolverStage: attempt.cliResolverStage,
-              };
-            },
+            codexProbeState: () => ({
+              loop: cockpitLoop?.diagnosticsSnapshot(),
+              retention: codexRetentionGate?.diagnosticsSnapshot(),
+              attempt: codexProbeAttempts.snapshot(),
+            }),
             now: () => new Date(),
             homedir,
             join,
