@@ -58,6 +58,11 @@ function readExtensionSource(): string {
   return fs.readFileSync(file, 'utf8');
 }
 
+function readProbeRunSource(): string {
+  const file = path.join(findRepoRoot(), 'src/adapters/codex/codexProbeRun.ts');
+  return fs.readFileSync(file, 'utf8');
+}
+
 function makeTempRoot(): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-codex-resolver-'));
   roots.push(root);
@@ -692,6 +697,10 @@ suite('SpawnCodexAppServer stdio discipline — no port', () => {
   });
 
   test('Cockpit diagnostics surfaces resolver labels only, never raw resolved paths', () => {
+    const probeRun = readProbeRunSource();
+    assert.match(probeRun, /runResult\.cliResolver \?\? 'not_found'/);
+    assert.match(probeRun, /runResult\.cliResolverStage \?\? 'nvm_not_found'/);
+    assert.doesNotMatch(probeRun, /codex(?:Cli)?(?:Executable|Path)\s*:/i);
     const src = readExtensionSource();
     assert.match(src, /codexCliResolver:\s*cockpitCodexCliResolver/);
     assert.match(src, /codexCliResolverStage:\s*cockpitCodexCliResolverStage/);

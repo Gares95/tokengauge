@@ -1,6 +1,7 @@
 // Fails the run when a Codex lifecycle test is skipped, missing, not run or
 // returns before its guarded start, and when any test could reach the runner
-// without the guarded spawn or enable the probe in an integration test.
+// or the production probe run without the guarded spawn, or enable the probe
+// in an integration test.
 
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -20,6 +21,7 @@ const RUNNER_CALLERS = [
   'test/_helpers/fakeCodexSpawn.ts',
   'test/unit/adapters/codex/codexProcessLifecycle.guard.test.ts',
 ];
+const PROBE_RUN_ENTRY = 'createCodexProbeRun';
 
 interface LifecycleTitles {
   readonly LIFECYCLE_TEST_TITLES: readonly string[];
@@ -76,6 +78,15 @@ suite('Codex lifecycle guard: source checks', () => {
       .map((file) => repoRelative(repoRoot, file))
       .filter((file) => !RUNNER_CALLERS.includes(file));
     assert.deepEqual(callers, [], `unguarded runner callers: ${callers.join(', ')}`);
+  });
+
+  test('Only the guarded spawn helper builds the production Codex probe run in test code', () => {
+    const repoRoot = findRepoRoot();
+    const builders = filesUnder(path.join(repoRoot, 'test'))
+      .filter((file) => fs.readFileSync(file, 'utf8').includes(PROBE_RUN_ENTRY))
+      .map((file) => repoRelative(repoRoot, file))
+      .filter((file) => !RUNNER_CALLERS.includes(file));
+    assert.deepEqual(builders, [], `unguarded probe run builders: ${builders.join(', ')}`);
   });
 
   test('No integration test enables the Codex native status probe', () => {

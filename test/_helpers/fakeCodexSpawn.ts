@@ -22,7 +22,12 @@ import type {
   CodexProbeRunRequest,
   CodexProbeRunResult,
 } from '../../src/adapters/codex/CodexAppServerProbe';
+import {
+  type CodexProbeRunDeps,
+  createCodexProbeRun,
+} from '../../src/adapters/codex/codexProbeRun';
 import { spawnCodexAppServerExchange } from '../../src/adapters/codex/spawnCodexAppServer';
+import type { SourceCandidate } from '../../src/core/cockpit/SourcePriorityResolver';
 import { findRepoRoot } from './repoRoot';
 
 export type FakeAppServerBehaviour =
@@ -94,6 +99,15 @@ export interface GuardedStart {
   readonly mapped: StartMapping;
 }
 
+// One call of a started child's kill method. Succeeded means kill() returned
+// true; false or a throw is a failed request. A successful request is not an
+// exit: the child counts as closed only once it emits 'close'.
+export interface TerminationRequest {
+  readonly succeeded: boolean;
+  // Bytes in the child's log when the request was made (0 without a log).
+  readonly logBytes: number;
+}
+
 export interface GuardedChild {
   readonly child: childProcess.ChildProcess;
   readonly mapped: StartMapping;
@@ -104,9 +118,11 @@ export interface GuardedChild {
   readonly logPath: string;
   readonly closed: Promise<void>;
   readonly isClosed: () => boolean;
+  readonly terminationRequests: readonly TerminationRequest[];
 }
 
 export interface GuardedSpawn {
+  readonly root: string;
   readonly spawn: typeof childProcess.spawn;
   readonly starts: GuardedStart[];
   readonly violations: string[];
@@ -177,6 +193,31 @@ export function runGuardedExchange(
   guard: GuardedSpawn,
 ): Promise<CodexProbeRunResult> {
   return spawnCodexAppServerExchange(request, { spawn: guard.spawn });
+}
+
+type GuardFixedDeps = 'spawnDeps' | 'hostEnv' | 'homedir' | 'cwd';
+
+// The production probe run, always through the guarded spawn with an
+// environment and home inside the guard's temp root; overrides can never
+// replace the spawn, the environment or the home.
+export function createGuardedProbeRun(
+  guard: GuardedSpawn,
+  overrides: Partial<Omit<CodexProbeRunDeps, GuardFixedDeps>> = {},
+): (signal: AbortSignal) => Promise<readonly SourceCandidate[]> {
+  return createCodexProbeRun({
+    probeEnabled: () => true,
+    extensionVersion: '1.2.3',
+    now: () => new Date(),
+    diagnostics: { record: () => {} },
+    onSpawnAttempt: () => {},
+    onMarkers: () => {},
+    onCliResolver: () => {},
+    onCwdLabel: () => {},
+    ...overrides,
+    homedir: () => guard.root,
+    hostEnv: { PATH: guard.root, HOME: guard.root, SHELL: fakeShellPath(guard.root) },
+    spawnDeps: { spawn: guard.spawn },
+  });
 }
 
 interface CheckedOptions {
@@ -271,6 +312,11 @@ function acceptedPassThrough(
   });
 }
 
+function logSize(logPath: string): number {
+  if (logPath === '') return 0;
+  return fs.statSync(logPath, { throwIfNoEntry: false })?.size ?? 0;
+}
+
 function realPathOrUndefined(file: string): string | undefined {
   try {
     return fs.realpathSync(file);
@@ -349,6 +395,18 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
         resolve();
       });
     });
+    const terminationRequests: TerminationRequest[] = [];
+    const signalChild = child.kill.bind(child);
+    child.kill = (signal?: NodeJS.Signals | number): boolean => {
+      const logBytes = logSize(logPath);
+      let succeeded = false;
+      try {
+        succeeded = signalChild(signal);
+        return succeeded;
+      } finally {
+        terminationRequests.push({ succeeded, logBytes });
+      }
+    };
     children.push({
       child,
       mapped,
@@ -357,6 +415,7 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
       logPath,
       closed: closedPromise,
       isClosed: () => closed,
+      terminationRequests,
     });
     return child;
   };
@@ -474,6 +533,7 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
   };
 
   return {
+    root,
     spawn: guarded as unknown as typeof childProcess.spawn,
     starts,
     violations,
