@@ -2,19 +2,35 @@
 // loop and card builder exactly as the extension composes them, fed by a fake
 // gather and an in-process probe that starts nothing, on fake clocks. The tests
 // never compose the transform chain themselves; the spies only observe what the
-// chain hands to the Claude gate and the stabilization pass.
+// chain hands to the Claude gate, the Codex retention gate, the stabilization pass
+// and the card builder. Two tests run the production probe run against guarded
+// Node fake app-servers.
 
 import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import * as claudeGateModule from '../../../src/cockpit/ClaudeSnapshotStabilityGate';
 import { type CockpitRuntime, createCockpitRuntime } from '../../../src/cockpit/CockpitRuntime';
 import * as passModule from '../../../src/cockpit/CockpitStabilizationPass';
-import type { GaugeCardViewModel } from '../../../src/cockpit/GaugeCardViewModel';
+import * as retentionModule from '../../../src/cockpit/CodexProbeRetentionGate';
+import {
+  buildGaugeCardViewModels,
+  type GaugeCardViewModel,
+} from '../../../src/cockpit/GaugeCardViewModel';
 import * as loopModule from '../../../src/cockpit/NativeStatusRefreshLoop';
+import type { CockpitFieldReason } from '../../../src/core/cockpit/CockpitState';
 import type { SourceCandidate } from '../../../src/core/cockpit/SourcePriorityResolver';
 import {
   buildCockpitStatusTooltip,
   formatCockpitStatusBarText,
 } from '../../../src/status/StatusBarUsageItem';
+import {
+  createGuardedProbeRun,
+  createGuardedSpawn,
+  type FakeAppServerBehaviour,
+  type GuardedSpawn,
+} from '../../_helpers/fakeCodexSpawn';
 
 const NOW_MS = Date.parse('2026-06-11T12:00:00.000Z');
 
@@ -165,5 +181,593 @@ suite('Cockpit runtime — Codex pipeline', () => {
     );
     const probed = passInputs[0].candidates.find((c) => c.scope.agent === 'codex');
     assert.equal(probed?.session?.usedPct, 12, 'the pass sees the retained probe result');
+  });
+});
+
+const SECOND = 1000;
+const PROCESS_TEST_TIMEOUT_MS = 20_000;
+
+// One probe outcome per probe attempt, built at the probe's wall time; the last one
+// repeats. A step that throws makes the probe reject without an abort.
+type ProbeStep = (atMs: number) => readonly SourceCandidate[];
+
+function codexReply(atMs: number, session?: number, weekly?: number): SourceCandidate {
+  return {
+    sourceTier: 'codex_status_snapshot',
+    producedAtMs: atMs,
+    scope: { provider: 'openai', agent: 'codex' },
+    confidence: 'medium',
+    ...(session !== undefined ? { session: { usedPct: session, leftPct: 100 - session } } : {}),
+    ...(weekly !== undefined ? { weekly: { usedPct: weekly, leftPct: 100 - weekly } } : {}),
+    agentVersion: 'codex/0.137.0',
+  };
+}
+
+function codexFailure(reason: CockpitFieldReason, atMs: number): SourceCandidate {
+  return {
+    sourceTier: 'unknown',
+    producedAtMs: atMs,
+    scope: { provider: 'openai', agent: 'codex' },
+    unavailableReason: reason,
+  };
+}
+
+const runtimes: CockpitRuntime[] = [];
+
+// Records what the chain hands to the card builder, then builds the cards with the
+// builder the loop would use: the production one unless an outer recorder wraps it.
+function recordBuiltCandidates(recorded: (readonly SourceCandidate[])[]): void {
+  const createLoop = loopModule.createNativeStatusRefreshLoop;
+  replaceExport(loopModule, 'createNativeStatusRefreshLoop', (options) => {
+    const build = options.buildViewModels ?? buildGaugeCardViewModels;
+    return createLoop({
+      ...options,
+      buildViewModels: (buildOptions) => {
+        recorded.push(buildOptions.candidates);
+        return build(buildOptions);
+      },
+    });
+  });
+}
+
+interface CodexTick {
+  readonly cards: GaugeCardViewModel[];
+  readonly card: GaugeCardViewModel;
+  readonly candidate: SourceCandidate | undefined;
+  readonly diag: retentionModule.CodexProbeRetentionDiagnosticsSnapshot;
+}
+
+interface CodexPipeline {
+  readonly runtime: CockpitRuntime;
+  readonly posts: GaugeCardViewModel[][];
+  // What each probe attempt returned to the loop, which merges it into the gate input.
+  readonly probeReturns: (readonly SourceCandidate[])[];
+  probes(): number;
+  tick(atMs: number): Promise<CodexTick>;
+}
+
+function codexPipeline(
+  steps: readonly ProbeStep[],
+  startMs: number,
+  runProbe?: (signal: AbortSignal) => Promise<readonly SourceCandidate[]>,
+): CodexPipeline {
+  const recorded: (readonly SourceCandidate[])[] = [];
+  recordBuiltCandidates(recorded);
+  const posts: GaugeCardViewModel[][] = [];
+  const probeReturns: (readonly SourceCandidate[])[] = [];
+  let clockMs = startMs;
+  let probes = 0;
+  const scripted = async (): Promise<readonly SourceCandidate[]> => {
+    const step = steps[Math.min(probes, steps.length - 1)] as ProbeStep;
+    probes += 1;
+    return step(clockMs);
+  };
+  const runtime = createCockpitRuntime({
+    snapshotPaths: [],
+    configuredAgents: ['codex'],
+    gather: () => [],
+    runProbe: async (signal) => {
+      const out = await (runProbe ?? scripted)(signal);
+      probeReturns.push(out);
+      return out;
+    },
+    probeEnabled: true,
+    pollIntervalSeconds: 15,
+    post: (viewModels) => {
+      posts.push(viewModels);
+    },
+    diagnostics: { record: () => {} },
+    now: () => new Date(clockMs),
+    setIntervalFn: () => ({}),
+    clearIntervalFn: () => {},
+  });
+  runtimes.push(runtime);
+  return {
+    runtime,
+    posts,
+    probeReturns,
+    probes: () => probes,
+    async tick(atMs: number): Promise<CodexTick> {
+      clockMs = atMs;
+      await runtime.loop.refresh('poll');
+      const cards = posts.at(-1);
+      assert.ok(cards !== undefined, 'nothing was posted');
+      const card = cards.find((c) => c.agent === 'codex');
+      assert.ok(card !== undefined, 'no Codex card');
+      const candidate = recorded.at(-1)?.find((c) => c.scope.agent === 'codex');
+      return { cards, card, candidate, diag: runtime.codexRetention.diagnosticsSnapshot() };
+    },
+  };
+}
+
+interface TickExpectation {
+  readonly freshness: GaugeCardViewModel['freshness'];
+  readonly reason: CockpitFieldReason | undefined;
+  readonly producedAtMs: number;
+  readonly bar: string;
+  readonly step: retentionModule.CodexRetentionStepRuleId;
+  readonly tier: retentionModule.CodexFreshnessTier;
+}
+
+function assertTick(tick: CodexTick, expected: TickExpectation, label: string): void {
+  assert.equal(tick.card.freshness, expected.freshness, `${label}: card state`);
+  assert.equal(tick.card.reason, expected.reason, `${label}: card reason`);
+  assert.equal(tick.candidate?.producedAtMs, expected.producedAtMs, `${label}: evidence time`);
+  assert.equal(formatCockpitStatusBarText(tick.cards), expected.bar, `${label}: status bar`);
+  assert.equal(tick.diag.lastStepRuleId, expected.step, `${label}: step`);
+  assert.equal(tick.diag.freshnessTier, expected.tier, `${label}: tier`);
+  assert.equal(tick.diag.lastAppliedReason, expected.reason, `${label}: applied reason`);
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve = (): void => {};
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+suite('Cockpit runtime — held Codex values stay anchored to their evidence', () => {
+  let guard: GuardedSpawn | undefined;
+  let root = '';
+  const processGuards: { readonly fake: GuardedSpawn; readonly root: string }[] = [];
+
+  function startGuard(behaviour: FakeAppServerBehaviour): GuardedSpawn {
+    const guardRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-codex-anchor-'));
+    const fake = createGuardedSpawn({
+      root: guardRoot,
+      plan: { codex: { kind: 'app-server', behaviour } },
+      allowedEnvKeys: ['PATH', 'HOME', 'SHELL'],
+    });
+    processGuards.push({ fake, root: guardRoot });
+    return fake;
+  }
+
+  teardown(async () => {
+    for (const runtime of runtimes.splice(0)) runtime.dispose();
+    for (const restore of restorers.splice(0).reverse()) restore();
+    for (const started of processGuards.splice(0)) {
+      try {
+        await started.fake.waitForChildrenClosed();
+        started.fake.assertClean();
+      } finally {
+        started.fake.killRemaining();
+        await started.fake.waitForChildrenClosed();
+        fs.rmSync(started.root, { recursive: true, force: true });
+      }
+    }
+    const current = guard;
+    guard = undefined;
+    if (current === undefined) return;
+    try {
+      await current.waitForChildrenClosed();
+      current.assertClean();
+    } finally {
+      current.killRemaining();
+      await current.waitForChildrenClosed();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('The runtime hands the retention gate the evaluation instant and whether a probe ran', async () => {
+    const contexts: loopModule.RefreshTransformContext[] = [];
+    const gateOptions: (retentionModule.CodexProbeRetentionStepOptions | undefined)[] = [];
+    const createLoop = loopModule.createNativeStatusRefreshLoop;
+    replaceExport(loopModule, 'createNativeStatusRefreshLoop', (options) => {
+      const transform = options.transformCandidates;
+      assert.ok(transform !== undefined, 'the runtime wires a transform');
+      return createLoop({
+        ...options,
+        transformCandidates: (merged, context) => {
+          contexts.push(context);
+          return transform(merged, context);
+        },
+      });
+    });
+    const createGate = retentionModule.createCodexProbeRetentionGate;
+    replaceExport(retentionModule, 'createCodexProbeRetentionGate', (options) => {
+      const gate = createGate(options);
+      return {
+        step: (candidates, stepOptions) => {
+          gateOptions.push(stepOptions);
+          return gate.step(candidates, stepOptions);
+        },
+        diagnosticsSnapshot: () => gate.diagnosticsSnapshot(),
+      };
+    });
+    let clockMs = NOW_MS;
+    const now = (): Date => {
+      clockMs += 1;
+      return new Date(clockMs);
+    };
+    const runtime = makeRuntime(now, []);
+    runtimes.push(runtime);
+    await runtime.loop.refresh('poll');
+    await runtime.loop.refresh('manual');
+
+    assert.equal(contexts.length, 3, 'startup, poll and manual ticks');
+    assert.deepEqual(
+      gateOptions,
+      contexts.map((context) => ({
+        resetRetainedProbeState: context.manualProbeRefresh,
+        evaluatedAtMs: context.evaluatedAtMs,
+        probeAttempted: context.probeAttempted,
+      })),
+    );
+    assert.deepEqual(
+      contexts.map((context) => context.probeAttempted),
+      [true, false, true],
+    );
+  });
+
+  test('A failed probe marks the held value last known until a supporting probe, at its own evidence time', async () => {
+    const pipeline = codexPipeline(
+      [
+        (t) => [codexReply(t, undefined, 30)],
+        (t) => [codexFailure('codex_probe_timeout', t)],
+        (t) => [codexFailure('codex_probe_timeout', t)],
+        (t) => [codexReply(t, undefined, 30)],
+      ],
+      NOW_MS,
+    );
+    const failed: TickExpectation = {
+      freshness: 'degraded',
+      reason: 'codex_probe_temporarily_unavailable',
+      producedAtMs: NOW_MS,
+      bar: 'TG: Codex 30% weekly (last known)',
+      step: 'codex_retention_retained_degraded',
+      tier: 'retained',
+    };
+    assertTick(
+      await pipeline.tick(NOW_MS),
+      {
+        freshness: 'fresh',
+        reason: undefined,
+        producedAtMs: NOW_MS,
+        bar: 'TG: Codex 30% weekly',
+        step: 'codex_retention_held_fresh',
+        tier: 'fresh',
+      },
+      'valid',
+    );
+    assertTick(await pipeline.tick(NOW_MS + 60 * SECOND), failed, 'failure tick');
+    for (const seconds of [75, 90, 105]) {
+      assertTick(await pipeline.tick(NOW_MS + seconds * SECOND), failed, `no-probe ${seconds} s`);
+    }
+    assertTick(await pipeline.tick(NOW_MS + 120 * SECOND), failed, 'repeated failure');
+    assertTick(await pipeline.tick(NOW_MS + 135 * SECOND), failed, 'no-probe 135 s');
+    assert.equal(pipeline.probes(), 3, 'probes at 0 s, 60 s and 120 s only');
+    const recovered = NOW_MS + 180 * SECOND;
+    assertTick(
+      await pipeline.tick(recovered),
+      {
+        freshness: 'fresh',
+        reason: undefined,
+        producedAtMs: recovered,
+        bar: 'TG: Codex 30% weekly',
+        step: 'codex_retention_accepted_fresh',
+        tier: 'fresh',
+      },
+      'recovery with an equal reading',
+    );
+    assertTick(
+      await pipeline.tick(NOW_MS + 195 * SECOND),
+      {
+        freshness: 'fresh',
+        reason: undefined,
+        producedAtMs: recovered,
+        bar: 'TG: Codex 30% weekly',
+        step: 'codex_retention_held_fresh',
+        tier: 'fresh',
+      },
+      'no-probe after recovery',
+    );
+  });
+
+  test('A lower-only success after a failure keeps the value last known', async () => {
+    const pipeline = codexPipeline(
+      [
+        (t) => [codexReply(t, undefined, 30)],
+        (t) => [codexFailure('codex_probe_timeout', t)],
+        (t) => [codexReply(t, undefined, 25)],
+      ],
+      NOW_MS,
+    );
+    await pipeline.tick(NOW_MS);
+    await pipeline.tick(NOW_MS + 60 * SECOND);
+    assertTick(
+      await pipeline.tick(NOW_MS + 120 * SECOND),
+      {
+        freshness: 'degraded',
+        reason: 'codex_probe_stale',
+        producedAtMs: NOW_MS,
+        bar: 'TG: Codex 30% weekly (last known)',
+        step: 'codex_retention_held_stale',
+        tier: 'stale',
+      },
+      'lower-only success',
+    );
+  });
+
+  test('Mixed support keeps the card last known until the other metric is confirmed', async () => {
+    const pipeline = codexPipeline(
+      [
+        (t) => [codexReply(t, 10, 60)],
+        (t) => [codexFailure('codex_probe_timeout', t)],
+        (t) => [codexReply(t, 12, 40)],
+        (t) => [codexReply(t, 5, 60)],
+      ],
+      NOW_MS,
+    );
+    await pipeline.tick(NOW_MS);
+    await pipeline.tick(NOW_MS + 60 * SECOND);
+    assertTick(
+      await pipeline.tick(NOW_MS + 120 * SECOND),
+      {
+        freshness: 'degraded',
+        reason: 'codex_probe_stale',
+        producedAtMs: NOW_MS,
+        bar: 'TG: Codex 12% 5h (last known)',
+        step: 'codex_retention_held_stale',
+        tier: 'stale',
+      },
+      'session confirmed, weekly lower',
+    );
+    assertTick(
+      await pipeline.tick(NOW_MS + 180 * SECOND),
+      {
+        freshness: 'fresh',
+        reason: undefined,
+        producedAtMs: NOW_MS + 120 * SECOND,
+        bar: 'TG: Codex 12% 5h',
+        step: 'codex_retention_held_fresh',
+        tier: 'fresh',
+      },
+      'weekly confirmed',
+    );
+  });
+
+  test('A metric omitted from a valid result is dropped and the confirmed one reads fresh', async () => {
+    const pipeline = codexPipeline(
+      [
+        (t) => [codexReply(t, 10, 60)],
+        (t) => [codexFailure('codex_probe_timeout', t)],
+        (t) => [codexReply(t, 12)],
+      ],
+      NOW_MS,
+    );
+    await pipeline.tick(NOW_MS);
+    await pipeline.tick(NOW_MS + 60 * SECOND);
+    const omitted = await pipeline.tick(NOW_MS + 120 * SECOND);
+    assertTick(
+      omitted,
+      {
+        freshness: 'fresh',
+        reason: undefined,
+        producedAtMs: NOW_MS + 120 * SECOND,
+        bar: 'TG: Codex 12% 5h',
+        step: 'codex_retention_accepted_fresh',
+        tier: 'fresh',
+      },
+      'weekly omitted',
+    );
+    assert.equal(omitted.card.weekly.usedPct, undefined, 'the omitted metric is not retained');
+  });
+
+  test('A probe that rejects without an abort is a failure after a valid value', async () => {
+    const pipeline = codexPipeline(
+      [
+        (t) => [codexReply(t, undefined, 30)],
+        () => {
+          throw new Error('probe failed');
+        },
+      ],
+      NOW_MS,
+    );
+    await pipeline.tick(NOW_MS);
+    assertTick(
+      await pipeline.tick(NOW_MS + 60 * SECOND),
+      {
+        freshness: 'degraded',
+        reason: 'codex_probe_temporarily_unavailable',
+        producedAtMs: NOW_MS,
+        bar: 'TG: Codex 30% weekly (last known)',
+        step: 'codex_retention_retained_degraded',
+        tier: 'retained',
+      },
+      'rejected probe',
+    );
+  });
+
+  test('A never-valid probe that rejects without an abort reads failed, never pending', async () => {
+    const pipeline = codexPipeline(
+      [
+        () => {
+          throw new Error('probe failed');
+        },
+      ],
+      NOW_MS,
+    );
+    for (const seconds of [0, 15, 30]) {
+      const tick = await pipeline.tick(NOW_MS + seconds * SECOND);
+      assert.equal(tick.card.freshness, 'unavailable', `t=${seconds}`);
+      assert.equal(tick.card.reason, 'codex_probe_failed', `t=${seconds}`);
+      assert.equal(formatCockpitStatusBarText(tick.cards), 'TG: Codex —');
+      assert.equal(tick.diag.lastAppliedReason, 'codex_probe_failed', `t=${seconds}`);
+    }
+  });
+
+  test('An exception inside the production probe run reaches the gate as a codex_probe_failed blocker', async function () {
+    this.timeout(PROCESS_TEST_TIMEOUT_MS);
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-codex-anchor-'));
+    const fake = createGuardedSpawn({
+      root,
+      plan: { codex: { kind: 'app-server', behaviour: 'reply' } },
+      allowedEnvKeys: ['PATH', 'HOME', 'SHELL'],
+    });
+    guard = fake;
+    // The probe completes; mapping its result reads this clock first and throws.
+    let clockReads = 0;
+    const probeRun = createGuardedProbeRun(fake, {
+      now: () => {
+        clockReads += 1;
+        if (clockReads === 1) throw new Error('clock failed while mapping the result');
+        return new Date(NOW_MS + 60 * SECOND);
+      },
+    });
+    let attempts = 0;
+    const pipeline = codexPipeline([], NOW_MS, async (signal) => {
+      attempts += 1;
+      return attempts === 1 ? [codexReply(NOW_MS, undefined, 30)] : probeRun(signal);
+    });
+    await pipeline.tick(NOW_MS);
+    const failed = await pipeline.tick(NOW_MS + 60 * SECOND);
+
+    assert.deepEqual(
+      fake.starts,
+      [{ requested: 'codex', mapped: 'fake-app-server' }],
+      'the probe run started the fake app-server once',
+    );
+    const returned = pipeline.probeReturns.at(-1);
+    assert.equal(returned?.length, 1);
+    assert.equal(returned?.[0]?.sourceTier, 'unknown');
+    assert.equal(returned?.[0]?.unavailableReason, 'codex_probe_failed');
+    assertTick(
+      failed,
+      {
+        freshness: 'degraded',
+        reason: 'codex_probe_temporarily_unavailable',
+        producedAtMs: NOW_MS,
+        bar: 'TG: Codex 30% weekly (last known)',
+        step: 'codex_retention_retained_degraded',
+        tier: 'retained',
+      },
+      'exception inside the probe run',
+    );
+  });
+
+  test('An out-of-range reset from the guarded fake app-server leaves the held value last known, never fresh', async function () {
+    this.timeout(PROCESS_TEST_TIMEOUT_MS);
+    const valid = startGuard('reply');
+    const outOfRange = startGuard('out-of-range-reset');
+    let wallMs = NOW_MS;
+    const probeClock = { now: () => new Date(wallMs) };
+    const validRun = createGuardedProbeRun(valid, probeClock);
+    const outOfRangeRun = createGuardedProbeRun(outOfRange, probeClock);
+    let attempts = 0;
+    const pipeline = codexPipeline([], NOW_MS, (signal) => {
+      attempts += 1;
+      return attempts === 1 ? validRun(signal) : outOfRangeRun(signal);
+    });
+    const tickAt = (atMs: number): Promise<CodexTick> => {
+      wallMs = atMs;
+      return pipeline.tick(atMs);
+    };
+
+    assertTick(
+      await tickAt(NOW_MS),
+      {
+        freshness: 'fresh',
+        reason: undefined,
+        producedAtMs: NOW_MS,
+        bar: 'TG: Codex 6% 5h',
+        step: 'codex_retention_held_fresh',
+        tier: 'fresh',
+      },
+      'valid value from the fake app-server',
+    );
+    const lastKnown: TickExpectation = {
+      freshness: 'degraded',
+      reason: 'codex_probe_temporarily_unavailable',
+      producedAtMs: NOW_MS,
+      bar: 'TG: Codex 6% 5h (last known)',
+      step: 'codex_retention_retained_degraded',
+      tier: 'retained',
+    };
+    const failed = await tickAt(NOW_MS + 60 * SECOND);
+    assertTick(failed, lastKnown, 'out-of-range reset');
+    const returned = pipeline.probeReturns.at(-1);
+    assert.equal(returned?.length, 1);
+    assert.equal(returned?.[0]?.sourceTier, 'unknown');
+    assert.equal(returned?.[0]?.unavailableReason, 'codex_probe_failed');
+    for (const seconds of [75, 90, 105]) {
+      const tick = await tickAt(NOW_MS + seconds * SECOND);
+      assertTick(tick, lastKnown, `no-probe ${seconds} s`);
+      assert.notEqual(tick.card.freshness, 'fresh', `no-probe ${seconds} s never reads fresh`);
+    }
+
+    assert.equal(attempts, 2, 'probes at 0 s and 60 s only');
+    for (const fake of [valid, outOfRange]) {
+      assert.deepEqual(
+        fake.starts,
+        [{ requested: 'codex', mapped: 'fake-app-server' }],
+        'each probe started its fake app-server once',
+      );
+    }
+    const served = fs.readFileSync(outOfRange.children[0]?.logPath ?? '', 'utf8');
+    assert.ok(
+      served.includes('method account/rateLimits/read'),
+      'the out-of-range reply answered a real rate-limit request',
+    );
+  });
+
+  test('A loop disposed mid-probe never steps the gate and posts nothing', async () => {
+    const started = deferred();
+    const pipeline = codexPipeline([], NOW_MS, (signal) => {
+      started.resolve();
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    });
+    await started.promise;
+    pipeline.runtime.dispose();
+    await pipeline.runtime.loop.refresh('poll');
+
+    assert.equal(pipeline.posts.length, 0, 'nothing posted for the cancelled attempt');
+    const diag = pipeline.runtime.codexRetention.diagnosticsSnapshot();
+    assert.equal(diag.lastStepRuleId, 'codex_retention_idle', 'the gate never stepped');
+    assert.equal(diag.lastAppliedReason, undefined, 'never codex_probe_failed');
+  });
+
+  test('A runtime replaced mid-probe never steps its gate; the replacement probes on its own', async () => {
+    const started = deferred();
+    const old = codexPipeline([], NOW_MS, (signal) => {
+      started.resolve();
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    });
+    await started.promise;
+    old.runtime.dispose();
+    const replacement = codexPipeline([(t) => [codexReply(t, undefined, 30)]], NOW_MS);
+    const current = await replacement.tick(NOW_MS);
+    await old.runtime.loop.refresh('poll');
+
+    assert.equal(old.posts.length, 0, 'the superseded runtime posted nothing');
+    const oldDiag = old.runtime.codexRetention.diagnosticsSnapshot();
+    assert.equal(oldDiag.lastStepRuleId, 'codex_retention_idle', 'its gate never stepped');
+    assert.equal(oldDiag.lastAppliedReason, undefined, 'never codex_probe_failed');
+    assert.equal(current.card.freshness, 'fresh');
+    assert.equal(formatCockpitStatusBarText(current.cards), 'TG: Codex 30% weekly');
   });
 });

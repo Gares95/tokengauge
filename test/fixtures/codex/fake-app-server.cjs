@@ -14,11 +14,28 @@ const BEHAVIOURS = new Set([
   'exit-early',
   'close-stdin',
   'stdin-deaf',
+  'out-of-range-reset',
 ]);
 
 const [behaviour, logPath] = process.argv.slice(2);
 const fixtureFile = path.join(__dirname, 'app-server-ratelimits.json');
 const fixture = JSON.parse(fs.readFileSync(fixtureFile, 'utf8'));
+
+// A valid epoch-seconds integer whose millisecond date lies beyond the largest
+// date JavaScript can represent (8.64e15 ms).
+const OUT_OF_RANGE_RESET_S = 9_000_000_000_000;
+
+function withOutOfRangeReset(limits) {
+  return { ...limits, primary: { ...limits.primary, resetsAt: OUT_OF_RANGE_RESET_S } };
+}
+
+function rateLimitsResult() {
+  if (behaviour !== 'out-of-range-reset') {
+    return { rateLimits: fixture.rateLimits, rateLimitsByLimitId: fixture.rateLimitsByLimitId };
+  }
+  const codex = withOutOfRangeReset(fixture.rateLimitsByLimitId.codex);
+  return { rateLimits: withOutOfRangeReset(fixture.rateLimits), rateLimitsByLimitId: { codex } };
+}
 
 function log(line) {
   fs.appendFileSync(logPath, `${line}\n`);
@@ -38,11 +55,7 @@ function reply(id, method) {
     return;
   }
   if (method === 'account/rateLimits/read') {
-    const result = {
-      rateLimits: fixture.rateLimits,
-      rateLimitsByLimitId: fixture.rateLimitsByLimitId,
-    };
-    send({ jsonrpc: '2.0', id, result });
+    send({ jsonrpc: '2.0', id, result: rateLimitsResult() });
   }
 }
 

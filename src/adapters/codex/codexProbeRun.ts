@@ -16,7 +16,12 @@ import {
   type CodexCliResolverStage,
   type CodexProbeDiagnosticLike,
 } from './CodexAppServerProbe';
-import { type CodexGatedProbeMarkers, probeCodexNativeStatusGated } from './CodexStatusSource';
+import {
+  type CodexGatedProbeMarkers,
+  type CodexGatedProbeResult,
+  codexNativeStatusBlocked,
+  probeCodexNativeStatusGated,
+} from './CodexStatusSource';
 import type { CodexSpawnDeps } from './spawnCodexAppServer';
 
 export type CodexProbeCwdLabel = 'unset' | 'home' | 'codex_home' | 'configured';
@@ -64,36 +69,52 @@ export function createCodexProbeRun(
     deps.onCliResolver('not_found', 'nvm_not_found');
     const codexProbeCwd = deps.cwd ?? deps.homedir();
     deps.onCwdLabel(labelCodexProbeCwd(codexProbeCwd, deps.homedir()));
-    const result = await probeCodexNativeStatusGated({
-      signal,
-      probeEnabled,
-      probe: probeEnabled
-        ? new CodexAppServerProbe({
-            runner: async (request) => {
-              deps.onSpawnAttempt();
-              const runnerModule = await import('./spawnCodexAppServer.js');
-              const runResult = await runnerModule.spawnCodexAppServerExchange(
-                request,
-                deps.spawnDeps ?? runnerModule.DEFAULT_CODEX_SPAWN_DEPS,
-              );
-              deps.onCliResolver(
-                runResult.cliResolver ?? 'not_found',
-                runResult.cliResolverStage ?? 'nvm_not_found',
-              );
-              return runResult;
-            },
-            extensionVersion: deps.extensionVersion,
-            diagnostics: deps.diagnostics,
-            // Spawn from a STABLE cwd (the user's home, where ~/.codex lives)
-            // rather than the ext host's unpredictable default — codex
-            // app-server startup can be cwd-sensitive.
-            cwd: codexProbeCwd,
-            hostEnv: deps.hostEnv,
-            timeoutMs: deps.timeoutMs,
-          })
-        : undefined,
-      now: deps.now,
-    });
+    let result: CodexGatedProbeResult;
+    try {
+      result = await probeCodexNativeStatusGated({
+        signal,
+        probeEnabled,
+        probe: probeEnabled
+          ? new CodexAppServerProbe({
+              runner: async (request) => {
+                deps.onSpawnAttempt();
+                const runnerModule = await import('./spawnCodexAppServer.js');
+                const runResult = await runnerModule.spawnCodexAppServerExchange(
+                  request,
+                  deps.spawnDeps ?? runnerModule.DEFAULT_CODEX_SPAWN_DEPS,
+                );
+                deps.onCliResolver(
+                  runResult.cliResolver ?? 'not_found',
+                  runResult.cliResolverStage ?? 'nvm_not_found',
+                );
+                return runResult;
+              },
+              extensionVersion: deps.extensionVersion,
+              diagnostics: deps.diagnostics,
+              // Spawn from a STABLE cwd (the user's home, where ~/.codex lives)
+              // rather than the ext host's unpredictable default — codex
+              // app-server startup can be cwd-sensitive.
+              cwd: codexProbeCwd,
+              hostEnv: deps.hostEnv,
+              timeoutMs: deps.timeoutMs,
+            })
+          : undefined,
+        now: deps.now,
+      });
+    } catch (error) {
+      // Cancelled: the loop that asked for this probe is gone.
+      if (signal.aborted) throw error;
+      // Any other exception is a failed attempt, never a skipped poll.
+      const blocked = codexNativeStatusBlocked('codex_probe_failed');
+      return [
+        {
+          sourceTier: 'unknown',
+          producedAtMs: deps.now().getTime(),
+          scope: blocked.scope,
+          unavailableReason: blocked.unavailableReason,
+        },
+      ];
+    }
     deps.onMarkers({
       stage: result.stage,
       ioStage: result.ioStage,

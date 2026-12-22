@@ -67,9 +67,9 @@ export function createCockpitRuntime(deps: CockpitRuntimeDeps): CockpitRuntime {
   // reason) rather than reverting to "No data source configured". On a no-probe
   // poll tick before any valid result, with the probe ENABLED, it injects an
   // honest codex_probe_pending card (never no_source); when disabled it injects
-  // nothing (the gatherer's codex_probe_disabled stands). Its clock keeps a card
-  // FRESH across the intervening no-probe ticks within CODEX_FRESH_TTL_MS and
-  // marks it stale/degraded only once the probe is overdue beyond the TTL.
+  // nothing (the gatherer's codex_probe_disabled stands). A held value keeps the
+  // evidence time of the probe that last supported it and reads last known after a
+  // failed probe, an overdue probe or evidence older than the freshness limit.
   const retentionGate = createCodexProbeRetentionGate({
     probeEnabled: deps.probeEnabled,
     now: deps.now,
@@ -98,6 +98,8 @@ export function createCockpitRuntime(deps: CockpitRuntimeDeps): CockpitRuntime {
       stabilizationPass.step(
         retentionGate.step(stabilityGate.settle(merged, context.evaluatedAtMs), {
           resetRetainedProbeState: context.manualProbeRefresh,
+          evaluatedAtMs: context.evaluatedAtMs,
+          probeAttempted: context.probeAttempted,
         }),
         context.evaluatedAtMs,
       ),

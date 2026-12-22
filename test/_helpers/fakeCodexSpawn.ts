@@ -41,7 +41,8 @@ export type FakeAppServerBehaviour =
   | 'drift'
   | 'exit-early'
   | 'close-stdin'
-  | 'stdin-deaf';
+  | 'stdin-deaf'
+  | 'out-of-range-reset';
 
 export type FakeLauncherMode = 'wait' | 'exit-first' | 'deaf-child';
 

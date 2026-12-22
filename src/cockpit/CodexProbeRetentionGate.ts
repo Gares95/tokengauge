@@ -51,17 +51,17 @@
 // ever re-surfaces a value that was already produced by a real valid probe.
 
 import type { CockpitFieldReason } from '../core/cockpit/CockpitState';
-import type { SourceCandidate } from '../core/cockpit/SourcePriorityResolver';
+import { FRESHNESS_LIMIT_MS, type SourceCandidate } from '../core/cockpit/SourcePriorityResolver';
+import { WRITER_CLOCK_SKEW_TOLERANCE_MS } from '../core/cockpit/writerTimestampFreshness';
+import { isWindowExpired } from './CockpitStabilizationPass';
 import { PROBE_MIN_INTERVAL_MS } from './NativeStatusRefreshLoop';
 
-// The probe FRESHNESS TTL. The Codex probe runs on a ~60s
-// cadence floor (PROBE_MIN_INTERVAL_MS) while the loop polls every 10-15s, so most
-// poll ticks carry NO codex candidate — that is "no new sample due yet", NOT a
-// failure. A successful probe keeps the card FRESH until this TTL expires (or an
-// actual failure occurs). The TTL is set strictly GREATER than the 60s probe floor
-// plus poll jitter (2× the floor) so a normal cadence — a fresh probe at least
-// every ~60s — keeps the card continuously fresh across every intervening no-probe
-// poll tick, with no fresh↔degraded flicker.
+// How long since the last successful probe a held value may go unchallenged. It
+// measures time since a successful probe and never creates freshness: past it the
+// probe is overdue and every held metric reads last known until a probe supports
+// it again. A held metric is only as fresh as the probe that last supported it;
+// that evidence age is judged separately against the 5 min FRESHNESS_LIMIT_MS.
+// Twice the 60 s probe floor, so a normal cadence never reaches it.
 export const CODEX_FRESH_TTL_MS = 120_000;
 
 // The GRACE margin added on top of the probe cadence
@@ -117,11 +117,10 @@ export interface CodexProbeRetentionDiagnosticsSnapshot {
   // (Math.round). Undefined before the first valid probe. A coarse age — never a
   // precise timestamp, never the probe payload.
   readonly lastProbeAgeBucketSeconds: number | undefined;
-  // The freshness tier of the currently-held Codex sample, decided against the
-  // sample-age bound (CODEX_SAMPLE_FRESH_MS): a sample within the bound is
-  // `fresh` (recent app-server probe); one past the bound (still retained, value
-  // kept) is `stale`; `retained` covers a held value degraded by an after-valid
-  // miss/parse/no-data reason that is not purely age. `none` before any valid probe.
+  // The freshness tier the last step decided: `fresh` only when the card may read
+  // fresh; `retained` while a failed attempt's reason keeps the value last known;
+  // `stale` for every other last-known case, including every held window expired;
+  // `none` while no value is held.
   readonly freshnessTier: CodexFreshnessTier;
   // Which limit window the held sample carries a value for — `session-5h`,
   // `weekly`, `both`, or `none`. A boolean-grade enum; never the used% itself.
@@ -179,6 +178,12 @@ export interface CodexProbeRetentionStepOptions {
   // retention before interpreting this manual probe result, so a current lower
   // in-window sample can replace a stale conservative hold.
   readonly resetRetainedProbeState?: boolean;
+  // The refresh's single evaluation instant. Every freshness, overdue and expiry
+  // decision of the step is taken at it; absent, the gate reads its own clock.
+  readonly evaluatedAtMs?: number;
+  // True only when this refresh ran a probe to its end. With no Codex candidate
+  // that probe failed (it threw before producing one); false on no-probe polls.
+  readonly probeAttempted?: boolean;
 }
 
 export interface CodexProbeRetentionGateOptions {
@@ -187,10 +192,8 @@ export interface CodexProbeRetentionGateOptions {
   // slot is filled with codex_probe_pending (or the last unavailable reason); when
   // DISABLED the gate never injects (the gatherer's codex_probe_disabled stands).
   readonly probeEnabled: boolean;
-  // An injected clock so the gate can distinguish "no probe
-  // due yet, still fresh" (a held value within CODEX_FRESH_TTL_MS) from "probe
-  // overdue/stuck" (the TTL expired → retained-stale). Pure: no I/O. Defaults to a
-  // real clock for production; tests inject a controllable one.
+  // The gate's clock, read only when a step carries no evaluation instant and for
+  // the diagnostics age. Defaults to a real clock; tests inject a controllable one.
   readonly now?: () => Date;
 }
 
@@ -206,10 +209,20 @@ function isCodex(candidate: SourceCandidate): boolean {
 type CodexMetric = 'session' | 'weekly';
 
 interface CodexMetricHold {
-  resetMs: number | undefined;
-  usedPct: number | undefined;
+  // The hold's own window, recorded on its first observation or a newer window and
+  // emitted with the value; a later reply never re-labels it.
+  readonly resetMs: number | undefined;
+  readonly resetsAt: string | undefined;
+  usedPct: number;
   leftPct: number | undefined;
+  // When the probe that last supported this value acquired it; undefined is unknown.
+  evidenceAtMs: number | undefined;
+  // One-way: set by a failure, an overdue probe or evidence that is too old or too
+  // far ahead; only evidence supporting this metric or a legitimate clear removes it.
+  lastKnown: boolean;
 }
+
+type Observation = 'supported' | 'rejected' | 'omitted';
 
 function resetMsOf(window: { resetsAt?: string } | undefined): number | undefined {
   const resetsAt = window?.resetsAt;
@@ -247,137 +260,184 @@ function retentionReasonFor(blockerReason: CockpitFieldReason | undefined): Cock
   return 'codex_probe_temporarily_unavailable';
 }
 
+function windowOf(hold: CodexMetricHold | undefined): SourceCandidate['session'] {
+  if (hold === undefined) {
+    return undefined;
+  }
+  return {
+    usedPct: hold.usedPct,
+    ...(hold.leftPct !== undefined ? { leftPct: hold.leftPct } : {}),
+    ...(hold.resetsAt !== undefined ? { resetsAt: hold.resetsAt } : {}),
+  };
+}
+
 export function createCodexProbeRetentionGate(
   options: CodexProbeRetentionGateOptions,
 ): CodexProbeRetentionGate {
   const { probeEnabled } = options;
   const now = options.now ?? ((): Date => new Date());
-  // The last-known VALID codex candidate (value-bearing). Undefined until the
-  // first valid probe; once set, a later miss/no-candidate retains it degraded.
-  let lastKnownValid: SourceCandidate | undefined;
-  // The wall-clock ms at which the last VALID codex result
-  // was accepted. The freshness TTL is measured from here, so a successful probe
-  // keeps the card fresh across the intervening no-probe poll ticks.
-  let lastValidAtMs = 0;
+  let holds: Partial<Record<CodexMetric, CodexMetricHold>> = {};
+  // The latest valid candidate; its non-window fields travel with the held value.
+  let base: SourceCandidate | undefined;
+  // The evaluation instant of the last successful probe; the overdue clock.
+  let lastSuccessAtMs: number | undefined;
+  // The after-valid reason of the last completed attempt when it failed; kept on
+  // every later poll until another attempt succeeds.
+  let failureReason: CockpitFieldReason | undefined;
   // The last unavailable reason actually emitted while never-valid — so an empty
   // codex slot before any valid result re-surfaces the precise reason rather than
   // flickering to a generic one.
   let lastUnavailableReason: CockpitFieldReason | undefined;
-  // The per-window conservative holds. A lagging probe
-  // sample reporting a stale LOWER in-window used% must never lower the gauge; only
-  // a genuine reset (a newer resetsAt) may. Mirror of the Claude conservative reducer.
-  const holds: Record<CodexMetric, CodexMetricHold> = {
-    session: { resetMs: undefined, usedPct: undefined, leftPct: undefined },
-    weekly: { resetMs: undefined, usedPct: undefined, leftPct: undefined },
-  };
   // Sticky boolean — set once the conservative reducer
   // has held back a lower in-window probe. A boolean only; never the value.
   let reducerRejectedLower = false;
-  // Whether the last accepted valid sample carried a
-  // parseable resetsAt on either window. Tracked from the emitted (conservative)
-  // candidate rather than the reducer hold (the hold only captures resetMs on a
-  // first-observation/genuine-reset, so a within-window sample that adds a reset
-  // would not update it). A boolean — never the reset instant itself.
-  let lastResetAtPresent = false;
-
-  // Apply the conservative reducer to one metric on a fresh valid probe, mutating
-  // its hold and returning
-  // the conservative { usedPct, leftPct, resetsAt } to surface. Same window (equal/
-  // unparseable reset) → max usedPct / min leftPct; a NEWER reset → accept the
-  // (possibly lower) incoming as the new window; an OLDER reset → keep the held
-  // value (a stale pre-reset sample can never take control back). An omitted
-  // metric in a fresh valid probe clears that metric's hold — absence is real
-  // source state, not a cue to retain a stale window.
-  function reduceMetric(
-    metric: CodexMetric,
-    window: { usedPct?: number; leftPct?: number; resetsAt?: string } | undefined,
-  ): { usedPct: number; leftPct?: number; resetsAt?: string } | undefined {
-    if (window === undefined || window.usedPct === undefined) {
-      holds[metric] = { resetMs: undefined, usedPct: undefined, leftPct: undefined };
-      return undefined;
-    }
-    const hold = holds[metric];
-    const incomingResetMs = resetMsOf(window);
-    const hadPrior = hold.usedPct !== undefined;
-    const bothTimed = incomingResetMs !== undefined && hold.resetMs !== undefined;
-    const isRealReset =
-      hadPrior && bothTimed && (incomingResetMs as number) > (hold.resetMs as number);
-    const isStaleOldWindow =
-      hadPrior && bothTimed && (incomingResetMs as number) < (hold.resetMs as number);
-
-    if (isStaleOldWindow) {
-      // A stale older-window sample — keep the held value; never lower.
-    } else if (isRealReset || !hadPrior) {
-      // First observation or a genuine reset → accept incoming as the new window.
-      hold.resetMs = incomingResetMs;
-      hold.usedPct = window.usedPct;
-      hold.leftPct = window.leftPct;
-    } else {
-      // Same window → conservative max usedPct / min leftPct; reject a lower used%.
-      if (window.usedPct >= (hold.usedPct as number)) {
-        hold.usedPct = window.usedPct;
-        if (window.leftPct !== undefined) {
-          hold.leftPct =
-            hold.leftPct === undefined ? window.leftPct : Math.min(hold.leftPct, window.leftPct);
-        }
-      } else {
-        // A lower in-window sample was held back. Record
-        // it (boolean only) so diagnostics can explain a high held value as a
-        // correctly-rejected lagging sample rather than a conversion bug.
-        reducerRejectedLower = true;
-      }
-    }
-    return {
-      usedPct: hold.usedPct as number,
-      ...(hold.leftPct !== undefined ? { leftPct: hold.leftPct } : {}),
-      ...(window.resetsAt !== undefined ? { resetsAt: window.resetsAt } : {}),
-    };
-  }
-
-  // Fold the conservative held session/weekly values into an accepted valid
-  // candidate so the emitted (and retained) value is never a lagging lower reading.
-  function withConservativeValues(candidate: SourceCandidate): SourceCandidate {
-    const session = reduceMetric('session', candidate.session);
-    const weekly = reduceMetric('weekly', candidate.weekly);
-    return {
-      ...candidate,
-      ...(session !== undefined ? { session } : {}),
-      ...(weekly !== undefined ? { weekly } : {}),
-    };
-  }
   // Rule-id/boolean-only diagnostics state. Records WHAT the gate did on
   // the most recent tick — never any value. Starts idle until the first step.
   let lastStepRuleId: CodexRetentionStepRuleId = 'codex_retention_idle';
   let lastAppliedReason: CockpitFieldReason | undefined;
+  let lastTier: CodexFreshnessTier = 'none';
+
+  const held = (): CodexMetricHold[] =>
+    [holds.session, holds.weekly].filter((hold): hold is CodexMetricHold => hold !== undefined);
 
   function clearHeldState(reason: CockpitFieldReason | undefined): void {
-    lastKnownValid = undefined;
-    lastValidAtMs = 0;
+    holds = {};
+    base = undefined;
+    lastSuccessAtMs = undefined;
+    failureReason = undefined;
     lastUnavailableReason = reason;
-    lastResetAtPresent = false;
     reducerRejectedLower = false;
-    holds.session = { resetMs: undefined, usedPct: undefined, leftPct: undefined };
-    holds.weekly = { resetMs: undefined, usedPct: undefined, leftPct: undefined };
   }
 
-  // Build the retained last-known candidate marked degraded with a reason. The
-  // value is kept (DEGRADED_WITH_VALUE_REASONS in GaugeCardViewModel); the reason
-  // surfaces the honest degraded story.
-  function retained(reason: CockpitFieldReason): SourceCandidate {
-    // lastKnownValid is guaranteed defined by the call sites below.
-    const known = lastKnownValid as SourceCandidate;
-    return { ...known, unavailableReason: reason };
+  // Evidence more than the writer skew ahead of the instant is unknown for good,
+  // and an unknown, too old or overdue value is last known until supported again.
+  function age(atMs: number): void {
+    const overdue =
+      lastSuccessAtMs !== undefined &&
+      (atMs - lastSuccessAtMs > CODEX_FRESH_TTL_MS ||
+        lastSuccessAtMs - atMs > WRITER_CLOCK_SKEW_TOLERANCE_MS);
+    for (const hold of held()) {
+      if (
+        hold.evidenceAtMs !== undefined &&
+        hold.evidenceAtMs - atMs > WRITER_CLOCK_SKEW_TOLERANCE_MS
+      ) {
+        hold.evidenceAtMs = undefined;
+      }
+      if (
+        overdue ||
+        hold.evidenceAtMs === undefined ||
+        atMs - hold.evidenceAtMs > FRESHNESS_LIMIT_MS
+      ) {
+        hold.lastKnown = true;
+      }
+    }
   }
 
-  // Re-emit the last-known valid candidate AS FRESH on a
-  // no-probe poll tick within the freshness TTL. The producedAtMs is refreshed to
-  // `now` so the SourcePriorityResolver's own freshness check does NOT mark it
-  // native_status_stale, and NO unavailableReason is carried so the VM renders it
-  // fresh — the card stays visually stable across the no-probe cadence (no flicker).
-  function retainedFresh(nowMs: number): SourceCandidate {
-    const known = lastKnownValid as SourceCandidate;
-    const { unavailableReason: _drop, ...rest } = known;
-    return { ...rest, producedAtMs: nowMs };
+  // Same window (equal or unparseable reset) → a higher-or-equal used% supports the
+  // hold; a NEWER reset → accept incoming as the new window, even when lower; an
+  // OLDER reset or a lower in-window reading changes nothing. An omitted metric in a
+  // valid probe clears that metric's hold — absence is real source state, not a cue
+  // to retain a stale window. Only support moves the evidence time.
+  function observe(metric: CodexMetric, candidate: SourceCandidate): Observation {
+    const window = candidate[metric];
+    if (window === undefined || window.usedPct === undefined) {
+      delete holds[metric];
+      return 'omitted';
+    }
+    const hold = holds[metric];
+    const incomingResetMs = resetMsOf(window);
+    const bothTimed = incomingResetMs !== undefined && hold?.resetMs !== undefined;
+    if (
+      hold === undefined ||
+      (bothTimed && (incomingResetMs as number) > (hold.resetMs as number))
+    ) {
+      holds[metric] = {
+        resetMs: incomingResetMs,
+        resetsAt: window.resetsAt,
+        usedPct: window.usedPct,
+        leftPct: window.leftPct,
+        evidenceAtMs: candidate.producedAtMs,
+        lastKnown: false,
+      };
+      return 'supported';
+    }
+    if (bothTimed && (incomingResetMs as number) < (hold.resetMs as number)) {
+      return 'rejected';
+    }
+    if (window.usedPct < hold.usedPct) {
+      reducerRejectedLower = true;
+      return 'rejected';
+    }
+    hold.usedPct = window.usedPct;
+    if (window.leftPct !== undefined) {
+      hold.leftPct =
+        hold.leftPct === undefined ? window.leftPct : Math.min(hold.leftPct, window.leftPct);
+    }
+    hold.evidenceAtMs = candidate.producedAtMs;
+    hold.lastKnown = false;
+    return 'supported';
+  }
+
+  // The held value as one candidate: its own windows and reset times, the oldest
+  // evidence of the metrics whose own window still applies (omitted when any of them
+  // is unknown), and a reason only while one of them is last known. With no window
+  // applying, the card shows no value and the oldest held evidence stays attached.
+  function emitHeld(atMs: number, acceptedEvery: boolean): SourceCandidate {
+    const all = held();
+    const applicable = all.filter((hold) => !isWindowExpired(windowOf(hold), atMs));
+    const counted = applicable.length > 0 ? applicable : all;
+    const evidence = counted.map((hold) => hold.evidenceAtMs);
+    const producedAtMs = evidence.every((at): at is number => at !== undefined)
+      ? Math.min(...evidence)
+      : undefined;
+    const latched = applicable.some((hold) => hold.lastKnown);
+    const latchedReason = failureReason ?? 'codex_probe_stale';
+    if (applicable.length === 0) {
+      lastStepRuleId = 'codex_retention_held_stale';
+      lastAppliedReason = 'native_window_reset_pending';
+      lastTier = 'stale';
+    } else if (latched && failureReason !== undefined) {
+      lastStepRuleId = 'codex_retention_retained_degraded';
+      lastAppliedReason = failureReason;
+      lastTier = 'retained';
+    } else if (latched) {
+      lastStepRuleId = 'codex_retention_held_stale';
+      lastAppliedReason = 'codex_probe_stale';
+      lastTier = 'stale';
+    } else if (acceptedEvery) {
+      lastStepRuleId = 'codex_retention_accepted_fresh';
+      lastAppliedReason = undefined;
+      lastTier = 'fresh';
+    } else {
+      lastStepRuleId = 'codex_retention_held_fresh';
+      lastAppliedReason = undefined;
+      lastTier = 'fresh';
+    }
+    const {
+      session: _session,
+      weekly: _weekly,
+      producedAtMs: _producedAtMs,
+      unavailableReason: _reason,
+      ...rest
+    } = base as SourceCandidate;
+    const session = windowOf(holds.session);
+    const weekly = windowOf(holds.weekly);
+    return {
+      ...rest,
+      ...(producedAtMs !== undefined ? { producedAtMs } : {}),
+      ...(session !== undefined ? { session } : {}),
+      ...(weekly !== undefined ? { weekly } : {}),
+      ...(latched ? { unavailableReason: latchedReason } : {}),
+    };
+  }
+
+  function injectedPending(reason: CockpitFieldReason, atMs: number): SourceCandidate {
+    return {
+      sourceTier: 'unknown',
+      producedAtMs: atMs,
+      scope: { provider: 'openai', agent: 'codex' },
+      unavailableReason: reason,
+    };
   }
 
   return {
@@ -385,6 +445,7 @@ export function createCodexProbeRetentionGate(
       candidates: readonly SourceCandidate[],
       stepOptions: CodexProbeRetentionStepOptions = {},
     ): readonly SourceCandidate[] {
+      const atMs = stepOptions.evaluatedAtMs ?? now().getTime();
       const codex = candidates.filter(isCodex);
       const others = candidates.filter((c) => !isCodex(c));
 
@@ -403,90 +464,61 @@ export function createCodexProbeRetentionGate(
         clearHeldState('codex_probe_disabled');
         lastStepRuleId = 'codex_retention_passed_blocker';
         lastAppliedReason = 'codex_probe_disabled';
+        lastTier = 'none';
         return [...others, disabled];
       }
 
-      // 1) A fresh valid codex result this tick → accept + remember; card recovers.
+      age(atMs);
+
+      // 1) A valid codex result this tick: each metric it supports takes its value
+      //    and evidence; a lower or older-window reading confirms nothing.
       const valid = codex.find(isValidCodexValue);
       if (valid !== undefined) {
-        // Fold the CONSERVATIVE per-window held value in
-        // so a lagging probe sample reporting a stale LOWER in-window used% can
-        // never lower the gauge (only a genuine reset may). The conservative
-        // candidate is what gets remembered + emitted + later retained.
-        const conservative = withConservativeValues(valid);
-        lastKnownValid = conservative;
-        // Stamp the freshness anchor on every valid accept so
-        // a fresh probe resets the sample-age window.
-        lastValidAtMs = now().getTime();
-        // Record (boolean only) whether the accepted
-        // sample carries a parseable resetsAt on either window.
-        lastResetAtPresent =
-          resetMsOf(conservative.session) !== undefined ||
-          resetMsOf(conservative.weekly) !== undefined;
-        lastStepRuleId = 'codex_retention_accepted_fresh';
-        lastAppliedReason = undefined;
-        return [...others, conservative];
+        const session = observe('session', valid);
+        const weekly = observe('weekly', valid);
+        base = valid;
+        lastSuccessAtMs = atMs;
+        failureReason = undefined;
+        age(atMs);
+        const acceptedEvery = session !== 'rejected' && weekly !== 'rejected';
+        return [...others, emitHeld(atMs, acceptedEvery)];
       }
 
-      // 2) A codex blocker present this tick (probe failure / disabled / valueless).
+      // 2) A failed attempt: a blocker, a valueless result, or a probe that ran to
+      //    its end without producing a codex candidate.
       const blocker = codex.find(isCodexBlocker);
-      if (blocker !== undefined) {
-        // A valueless VALID snapshot (snapshot tier, no value) reaching here is
-        // already classified as "no data"; otherwise use the blocker's reason.
-        const reasonIsValueless = blocker.sourceTier === 'codex_status_snapshot';
-        if (lastKnownValid !== undefined) {
-          const reason = reasonIsValueless
-            ? 'codex_probe_no_data_after_valid'
-            : retentionReasonFor(blocker.unavailableReason);
-          lastStepRuleId = 'codex_retention_retained_degraded';
-          lastAppliedReason = reason;
-          return [...others, retained(reason)];
+      const valueless = blocker === undefined && codex.length > 0;
+      const attemptedWithoutCandidate = codex.length === 0 && stepOptions.probeAttempted === true;
+      if (held().length > 0 && (blocker !== undefined || valueless || attemptedWithoutCandidate)) {
+        failureReason =
+          blocker !== undefined
+            ? retentionReasonFor(blocker.unavailableReason)
+            : valueless
+              ? 'codex_probe_no_data_after_valid'
+              : 'codex_probe_temporarily_unavailable';
+        for (const hold of held()) {
+          hold.lastKnown = true;
         }
+        return [...others, emitHeld(atMs, false)];
+      }
+      if (blocker !== undefined) {
         // Never had a value — pass the honest blocker through unchanged and
         // remember its reason for any later no-candidate tick.
         lastUnavailableReason = blocker.unavailableReason;
         lastStepRuleId = 'codex_retention_passed_blocker';
         lastAppliedReason = blocker.unavailableReason;
+        lastTier = 'none';
         return [...others, blocker];
       }
-
-      // A non-blocker codex candidate that is neither valid nor a blocker (e.g. a
-      // valueless snapshot with no unavailableReason). Treat exactly like a miss.
-      const valuelessCodex = codex.length > 0;
-      if (valuelessCodex && lastKnownValid !== undefined) {
-        lastStepRuleId = 'codex_retention_retained_degraded';
-        lastAppliedReason = 'codex_probe_no_data_after_valid';
-        return [...others, retained('codex_probe_no_data_after_valid')];
+      if (attemptedWithoutCandidate) {
+        // Never valid and the attempt failed: never report it as not yet run.
+        lastUnavailableReason = 'codex_probe_failed';
       }
 
-      // 3) NO usable codex candidate this tick (the no-probe poll tick). This is
-      //    "no new sample due yet", NOT a failure (a real failure carries a blocker
-      //    and is handled above). Gate on the freshness bound.
-      if (lastKnownValid !== undefined) {
-        const nowMs = now().getTime();
-        // CADENCE-COMPATIBLE honesty bound. A held sample
-        // claims bare `fresh` while it is younger than CODEX_SAMPLE_FRESH_MS, which
-        // is now PROBE_MIN_INTERVAL_MS + grace (aligned with the retention TTL) so a
-        // held sample stays fresh across a normal no-probe interval — no fresh↔stale
-        // flap on every cadence boundary while idle (the idle-flap regression).
-        // Past the bound the probe is genuinely OVERDUE/stuck: the value is KEPT but
-        // degraded with the precise `codex_probe_stale` reason — never bare fresh,
-        // never blanked. (A REAL probe failure does not wait for this clock — it
-        // arrives as a blocker handled above and degrades immediately.)
-        if (nowMs - lastValidAtMs <= CODEX_SAMPLE_FRESH_MS) {
-          // Within the bound: re-emit the last-known value AS FRESH (no degraded
-          // reason, producedAtMs refreshed) so the card stays visually stable across
-          // the no-probe cadence — no fresh↔degraded flicker.
-          lastStepRuleId = 'codex_retention_held_fresh';
-          lastAppliedReason = undefined;
-          return [...others, retainedFresh(nowMs)];
-        }
-        // Past the cadence-compatible bound — the probe is overdue and the sample can
-        // no longer claim to be current vs the live native status. Retain the value
-        // but mark it STALE/degraded (never unavailable/no-source).
-        lastStepRuleId = 'codex_retention_held_stale';
-        lastAppliedReason = 'codex_probe_stale';
-        return [...others, retained('codex_probe_stale')];
+      // 3) No probe this tick (or a never-valid failure without a blocker): the held
+      //    value is re-emitted at its own evidence time, never the read time.
+      if (held().length > 0) {
+        return [...others, emitHeld(atMs, false)];
       }
       if (probeEnabled) {
         // Enabled but never-valid → inject an honest pending/last-unavailable
@@ -494,40 +526,24 @@ export function createCodexProbeRetentionGate(
         const reason = lastUnavailableReason ?? 'codex_probe_pending';
         lastStepRuleId = 'codex_retention_injected_pending';
         lastAppliedReason = reason;
-        return [
-          ...others,
-          {
-            sourceTier: 'unknown',
-            producedAtMs: Date.now(),
-            scope: { provider: 'openai', agent: 'codex' },
-            unavailableReason: reason,
-          } satisfies SourceCandidate,
-        ];
+        lastTier = 'none';
+        return [...others, injectedPending(reason, atMs)];
       }
       // Probe disabled and no codex candidate — never fabricate (the gatherer's
       // codex_probe_disabled is the authoritative disabled card). Pass through.
       lastStepRuleId = 'codex_retention_passed_through';
       lastAppliedReason = undefined;
+      lastTier = 'none';
       return candidates;
     },
     diagnosticsSnapshot(): CodexProbeRetentionDiagnosticsSnapshot {
-      // Derive the freshness clarity block from the held
-      // state, ALWAYS against the same sample-age bound the step() uses, so
-      // the diagnostics tier matches the card's fresh/stale decision exactly.
-      const hasValid = lastKnownValid !== undefined;
-      const ageMs = hasValid ? now().getTime() - lastValidAtMs : undefined;
-      const lastProbeAgeBucketSeconds = ageMs === undefined ? undefined : Math.round(ageMs / 1000);
-      const freshnessTier: CodexFreshnessTier = !hasValid
-        ? 'none'
-        : (ageMs as number) <= CODEX_SAMPLE_FRESH_MS
-          ? 'fresh'
-          : // Past the tight bound: a pure-age miss reads as stale; a held value
-            // degraded by a non-age after-valid reason reads as retained.
-            lastStepRuleId === 'codex_retention_retained_degraded'
-            ? 'retained'
-            : 'stale';
-      const hasSession = holds.session.usedPct !== undefined;
-      const hasWeekly = holds.weekly.usedPct !== undefined;
+      const hasValid = held().length > 0;
+      const lastProbeAgeBucketSeconds =
+        lastSuccessAtMs === undefined
+          ? undefined
+          : Math.round((now().getTime() - lastSuccessAtMs) / 1000);
+      const hasSession = holds.session !== undefined;
+      const hasWeekly = holds.weekly !== undefined;
       const windowUsed: CodexWindowUsed =
         hasSession && hasWeekly
           ? 'both'
@@ -536,16 +552,16 @@ export function createCodexProbeRetentionGate(
             : hasWeekly
               ? 'weekly'
               : 'none';
-      const resetAtPresent = lastResetAtPresent;
       return {
         probeEnabled,
         hasLastKnownValid: hasValid,
         lastStepRuleId,
         lastAppliedReason,
         lastProbeAgeBucketSeconds,
-        freshnessTier,
+        // The tier the last step decided, so diagnostics agree with the card.
+        freshnessTier: hasValid ? lastTier : 'none',
         windowUsed,
-        resetAtPresent,
+        resetAtPresent: held().some((hold) => hold.resetMs !== undefined),
         reducerRejectedLower,
       };
     },

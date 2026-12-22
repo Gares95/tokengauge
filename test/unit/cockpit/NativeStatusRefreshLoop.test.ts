@@ -1033,7 +1033,8 @@ suite('NativeStatusRefreshLoop × CodexProbeRetentionGate cadence', () => {
           opts.onProbe?.();
           const out = opts.probeOutcomes[Math.min(probeIdx, opts.probeOutcomes.length - 1)] ?? [];
           probeIdx += 1;
-          return out;
+          // A probe's evidence time is its own wall time, as in production.
+          return out.map((c) => ({ ...c, producedAtMs: opts.clock.now().getTime() }));
         },
         transformCandidates: (
           merged: readonly SourceCandidate[],
@@ -1401,7 +1402,7 @@ suite('NativeStatusRefreshLoop × CodexProbeRetentionGate cadence', () => {
         runProbe: async (): Promise<readonly SourceCandidate[]> => {
           const out = probeOutcomes[Math.min(probeIdx, probeOutcomes.length - 1)] ?? [];
           probeIdx += 1;
-          return out;
+          return out.map((c) => ({ ...c, producedAtMs: clock.now().getTime() }));
         },
         transformCandidates: (
           merged: readonly SourceCandidate[],
