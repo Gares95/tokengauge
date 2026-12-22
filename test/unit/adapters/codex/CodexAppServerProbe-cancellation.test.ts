@@ -45,6 +45,15 @@ function nextTurn(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
+// Waits for the run to settle either way; the caller asserts how.
+async function settled(run: Promise<unknown>): Promise<void> {
+  try {
+    await run;
+  } catch {
+    // The rejection is what the caller asserts.
+  }
+}
+
 // A runner whose start-up and both replies are released by the test.
 function controlledRunner(options: { gateStart?: boolean } = {}) {
   const started = deferred<void>();
@@ -165,12 +174,14 @@ suite('CodexAppServerProbe: cancellation', () => {
     // settles (by timing out) and the assertion below reports the real defect.
     const { probe } = makeProbe(runner, 200);
     const controller = new AbortController();
-    const outcome = track(probe.run(controller.signal));
+    const run = probe.run(controller.signal);
+    const outcome = track(run);
     await nextTurn();
 
     controller.abort();
     initialize.resolve(FIXTURE.initialize);
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await settled(run);
+    await nextTurn();
 
     assert.deepEqual(state.methods, ['initialize'], 'nothing may be sent after cancellation');
     assertAborted(outcome.current);
@@ -180,13 +191,15 @@ suite('CodexAppServerProbe: cancellation', () => {
     const { runner, state, started } = controlledRunner({ gateStart: true });
     const { probe } = makeProbe(runner, 200);
     const controller = new AbortController();
-    const outcome = track(probe.run(controller.signal));
+    const run = probe.run(controller.signal);
+    const outcome = track(run);
     await nextTurn();
     assert.equal(state.calls, 1);
 
     controller.abort();
     started.resolve();
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await settled(run);
+    await nextTurn();
 
     assert.deepEqual(state.methods, [], 'a child that started after abort is never driven');
     assert.equal(state.killCount, 1, 'a child that started after abort is killed');

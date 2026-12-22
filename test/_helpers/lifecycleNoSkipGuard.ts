@@ -47,7 +47,8 @@ export function findSuiteViolations(root: Mocha.Suite, expected: SuiteExpectatio
       continue;
     }
     const [test] = matches;
-    if (typeof test.fn !== 'function') {
+    // Mocha deletes test.fn when a suite ends; body is the source text it keeps.
+    if (test.body === '') {
       problems.push(`${title}: has no body`);
     }
     if (test.isPending()) {

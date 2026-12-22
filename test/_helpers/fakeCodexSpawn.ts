@@ -1,14 +1,21 @@
 // A fail-closed spawn for tests that drive the Codex app-server runner. The one
-// program it ever starts is `process.execPath` running a Node fixture from
+// program it starts on its own is `process.execPath` running a Node fixture from
 // test/fixtures/codex; the requested file only selects the planned fixture.
 // Anything unplanned is recorded as a violation and throws. The runner swallows
 // a throwing spawn and moves on to the next lookup, so assertClean() in teardown
 // is what turns a violation into a failed test.
+//
+// The only other starts are pass-through entries, and only the POSIX resolver
+// tests listed in RESOLVER_PASS_THROUGH_TITLES may declare them: a file the
+// test wrote inside its own temp root, or the approved system bash, each with
+// fixed arguments and environment keys and checked by real path before it
+// starts.
 
 import * as assert from 'node:assert/strict';
 import * as childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { PassThrough } from 'node:stream';
 import type {
@@ -53,15 +60,34 @@ export interface PlannedShell {
   readonly behaviour: FakeShellBehaviour;
 }
 
+export interface PassThroughEntry {
+  // The exact absolute path the runner requests; never a pattern, never bare `codex`.
+  readonly path: string;
+  // `temp-root`: a regular file the test wrote inside its own temp root.
+  // `system-shell`: one of APPROVED_SHELLS.
+  readonly source: 'temp-root' | 'system-shell';
+  // Which runner start this is, which fixes the stdio the runner must pass.
+  readonly role: 'app-server' | 'login-shell';
+  readonly args: readonly string[];
+  // Exactly the environment keys the runner passes for this start.
+  readonly envKeys: readonly string[];
+}
+
 export interface GuardPlan {
   // What a request for exactly `codex` with `['app-server']` becomes.
   readonly codex?: PlannedStart;
   // Absolute app-server paths inside the root, as a resolver would find them.
   readonly paths?: Readonly<Record<string, PlannedStart>>;
   readonly shell?: PlannedShell;
+  readonly passThrough?: readonly PassThroughEntry[];
 }
 
-export type StartMapping = 'fake-app-server' | 'fake-launcher' | 'fake-login-shell' | 'enoent';
+export type StartMapping =
+  | 'fake-app-server'
+  | 'fake-launcher'
+  | 'fake-login-shell'
+  | 'enoent'
+  | 'pass-through';
 
 export interface GuardedStart {
   readonly requested: string;
@@ -74,6 +100,7 @@ export interface GuardedChild {
   readonly requested: string;
   // The environment handed to the real spawn (the runner's plus the fake's own keys).
   readonly env: Readonly<Record<string, string>>;
+  // Empty for a pass-through start, which keeps no log.
   readonly logPath: string;
   readonly closed: Promise<void>;
   readonly isClosed: () => boolean;
@@ -101,6 +128,31 @@ export interface GuardedSpawnOptions {
 // unplanned start is refused.
 export const UNPLANNED_ABSOLUTE_PATH =
   process.platform === 'win32' ? 'C:\\Windows\\System32\\where.exe' : '/usr/bin/env';
+
+// The POSIX-only resolver tests of spawnCodexAppServer-stdio.test.ts, the only
+// tests that may declare pass-through entries.
+export const RESOLVER_PASS_THROUGH_TITLES: readonly string[] = [
+  'Extension PATH finds Codex before invoking the shell resolver',
+  'Extension PATH missing Codex but user shell resolver finds Codex',
+  'shell resolver empty result returns not_found without fake I/O',
+  'shell resolver invalid result returns not_found without fake I/O',
+  'shell resolver timeout result returns not_found without fake I/O',
+  'NativeStatusProbe=true shell-resolved Codex proceeds to app-server probe',
+  'NVM fallback finds Codex under HOME .nvm',
+  'NVM_DIR is respected when present',
+  'Multiple NVM candidates are bounded and latest-version deterministic',
+  'NVM non-executable candidate is rejected',
+  'NVM basename mismatch is rejected',
+  'NVM candidate escaping the NVM root is rejected',
+  'NVM resolver does not include raw paths in its result surface',
+  'NativeStatusProbe=true NVM-resolved Codex proceeds to app-server probe',
+];
+
+export const APPROVED_SHELLS: readonly string[] = ['/bin/bash', '/usr/bin/bash'];
+
+// Pass-through needs a POSIX shell and executable bits; on Windows every
+// pass-through start is refused.
+export const POSIX_PASS_THROUGH = process.platform !== 'win32';
 
 const startCounts = new Map<string, number>();
 let currentTest: string | undefined;
@@ -186,6 +238,47 @@ function missingExecutable(command: string, args: readonly string[]): childProce
   return child as unknown as childProcess.ChildProcess;
 }
 
+// Declaration-time checks. A refused entry is recorded as a violation and
+// dropped, so a later start of its path is refused as unplanned.
+function acceptedPassThrough(
+  entries: readonly PassThroughEntry[],
+  root: string,
+  owner: string | undefined,
+  violations: string[],
+): readonly PassThroughEntry[] {
+  if (entries.length === 0) return [];
+  if (owner === undefined || !RESOLVER_PASS_THROUGH_TITLES.includes(owner)) {
+    violations.push(`pass-through declared outside the listed resolver tests: ${owner ?? '-'}`);
+    return [];
+  }
+  return entries.filter((entry) => {
+    if (entry.path === 'codex' || !path.isAbsolute(entry.path)) {
+      violations.push(`${entry.path}: bare codex or a relative path is never pass-through`);
+      return false;
+    }
+    if (entry.source === 'system-shell') {
+      if (!APPROVED_SHELLS.includes(entry.path) || entry.role !== 'login-shell') {
+        violations.push(`${entry.path}: not the approved shell`);
+        return false;
+      }
+      return true;
+    }
+    if (!isInside(root, entry.path)) {
+      violations.push(`${entry.path}: pass-through file outside the test root`);
+      return false;
+    }
+    return true;
+  });
+}
+
+function realPathOrUndefined(file: string): string | undefined {
+  try {
+    return fs.realpathSync(file);
+  } catch {
+    return undefined;
+  }
+}
+
 export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
   const { root, plan } = options;
   const expectedCwd = options.cwd ?? root;
@@ -193,6 +286,7 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
   const starts: GuardedStart[] = [];
   const violations: string[] = [];
   const children: GuardedChild[] = [];
+  const passThrough = acceptedPassThrough(plan.passThrough ?? [], root, currentTest, violations);
 
   for (const file of Object.keys(plan.paths ?? {})) {
     if (!path.isAbsolute(file) || !isInside(root, file)) {
@@ -241,24 +335,13 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
     }
   };
 
-  // The only real start: process.execPath running a fixture. ELECTRON_RUN_AS_NODE
-  // makes the extension host's executable behave as Node; it is added here, never
-  // by the runner.
-  const startFixture = (
+  const track = (
+    child: childProcess.ChildProcess,
     requested: string,
     mapped: Exclude<StartMapping, 'enoent'>,
-    fixtureArgs: (logPath: string) => readonly string[],
-    checked: CheckedOptions,
-    extraEnv: (logPath: string) => Readonly<Record<string, string>>,
+    env: Readonly<Record<string, string>>,
+    logPath: string,
   ): childProcess.ChildProcess => {
-    const logPath = path.join(root, `fake-start-${starts.length}.log`);
-    const env = { ...checked.env, ...extraEnv(logPath), ELECTRON_RUN_AS_NODE: '1' };
-    countStart(requested, mapped);
-    const fixture = fixturePath(`${mapped}.cjs`);
-    const child = childProcess.spawn(process.execPath, [fixture, ...fixtureArgs(logPath)], {
-      ...checked.options,
-      env,
-    });
     let closed = false;
     const closedPromise = new Promise<void>((resolve) => {
       child.once('close', () => {
@@ -276,6 +359,68 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
       isClosed: () => closed,
     });
     return child;
+  };
+
+  // The only start of a fake: process.execPath running a fixture.
+  // ELECTRON_RUN_AS_NODE makes the extension host's executable behave as Node; it
+  // is added here, never by the runner.
+  const startFixture = (
+    requested: string,
+    mapped: Exclude<StartMapping, 'enoent' | 'pass-through'>,
+    fixtureArgs: (logPath: string) => readonly string[],
+    checked: CheckedOptions,
+    extraEnv: (logPath: string) => Readonly<Record<string, string>>,
+  ): childProcess.ChildProcess => {
+    const logPath = path.join(root, `fake-start-${starts.length}.log`);
+    const env = { ...checked.env, ...extraEnv(logPath), ELECTRON_RUN_AS_NODE: '1' };
+    countStart(requested, mapped);
+    const fixture = fixturePath(`${mapped}.cjs`);
+    const child = childProcess.spawn(process.execPath, [fixture, ...fixtureArgs(logPath)], {
+      ...checked.options,
+      env,
+    });
+    return track(child, requested, mapped, env, logPath);
+  };
+
+  // Every check runs before anything starts, on the path as resolved now, so a
+  // symlink swapped in after the plan was written is still caught.
+  const startPassThrough = (
+    command: string,
+    entry: PassThroughEntry,
+    args: readonly string[],
+    spawnOptions: childProcess.SpawnOptions | undefined,
+  ): childProcess.ChildProcess => {
+    if (!sameList(args, entry.args)) refuse(`${command}: unexpected arguments`);
+    const stdio = entry.role === 'app-server' ? APP_SERVER_STDIO : SHELL_STDIO;
+    const checked = checkOptions(command, spawnOptions, stdio);
+    const envKeys = Object.keys(checked.options.env ?? {}).sort();
+    if (!sameList(envKeys, [...entry.envKeys].sort())) {
+      refuse(`${command}: environment keys differ from the entry: ${envKeys.join(',')}`);
+    }
+    const real = realPathOrUndefined(command);
+    if (real === undefined) return refuse(`${command}: cannot be resolved`);
+    if (entry.source === 'temp-root') {
+      const rootStat = fs.lstatSync(root, { throwIfNoEntry: false });
+      if (rootStat === undefined || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+        refuse(`${command}: the test root is a symbolic link or not a directory`);
+      }
+      const realRoot = realPathOrUndefined(root);
+      const realTmp = realPathOrUndefined(os.tmpdir());
+      if (realRoot === undefined || realTmp === undefined || !isInside(realTmp, realRoot)) {
+        refuse(`${command}: the test root does not resolve inside the temp folder`);
+      }
+      if (realRoot === undefined || !isInside(realRoot, real)) {
+        refuse(`${command}: resolves outside the test root`);
+      }
+    } else {
+      const approved = APPROVED_SHELLS.map(realPathOrUndefined);
+      if (!approved.includes(real)) refuse(`${command}: does not resolve to the approved shell`);
+    }
+    if (!fs.statSync(real).isFile()) refuse(`${command}: not a regular file`);
+    if (!POSIX_PASS_THROUGH) refuse(`${command}: pass-through is POSIX-only`);
+    countStart(command, 'pass-through');
+    const child = childProcess.spawn(command, [...args], checked.options);
+    return track(child, command, 'pass-through', checked.env, '');
   };
 
   const startPlanned = (
@@ -307,6 +452,8 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
       if (plan.codex === undefined) return refuse('codex: no planned start');
       return startPlanned(command, plan.codex, args, spawnOptions);
     }
+    const entry = passThrough.find((candidate) => candidate.path === command);
+    if (entry !== undefined) return startPassThrough(command, entry, args, spawnOptions);
     if (!path.isAbsolute(command) || !isInside(root, command)) {
       return refuse(`${command}: not a planned executable`);
     }
@@ -321,9 +468,9 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
       });
       return startFixture(command, 'fake-login-shell', () => args, checked, extraEnv);
     }
-    const entry = plan.paths?.[command];
-    if (entry === undefined) return refuse(`${command}: not a planned executable`);
-    return startPlanned(command, entry, args, spawnOptions);
+    const planned = plan.paths?.[command];
+    if (planned === undefined) return refuse(`${command}: not a planned executable`);
+    return startPlanned(command, planned, args, spawnOptions);
   };
 
   return {

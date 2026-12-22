@@ -14,12 +14,17 @@ import {
 } from '../../../../src/adapters/codex/CodexAppServerProbe';
 import { DEFAULT_CODEX_SPAWN_DEPS } from '../../../../src/adapters/codex/spawnCodexAppServer';
 import {
+  APPROVED_SHELLS,
   createGuardedSpawn,
   fakeCodexPath,
   fakeShellPath,
   type GuardedSpawn,
   type GuardPlan,
+  type PassThroughEntry,
+  POSIX_PASS_THROUGH,
+  RESOLVER_PASS_THROUGH_TITLES,
   runGuardedExchange,
+  setCurrentTest,
   UNPLANNED_ABSOLUTE_PATH,
 } from '../../../_helpers/fakeCodexSpawn';
 import { findRepoRoot } from '../../../_helpers/repoRoot';
@@ -235,6 +240,189 @@ suite('Fake Codex spawn: fail-closed harness', () => {
       { requested: codex, mapped: 'fake-app-server' },
     ]);
     fake.assertClean();
+  });
+});
+
+// The keys a pass-through entry in these self-tests expects, and the wider set
+// the guard itself allows, so that an entry check is what refuses the extra key.
+const PASS_ENV_KEYS = ['PATH', 'HOME', 'SHELL'];
+const PASS_ALLOWED_ENV_KEYS = [...PASS_ENV_KEYS, 'NVM_DIR'];
+const SHELL_ARGS = ['-lc', 'command -v codex'];
+
+suite('Fake Codex spawn: pass-through limits', () => {
+  let root = '';
+  let guard: GuardedSpawn | undefined;
+
+  setup(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-fake-pass-'));
+    guard = undefined;
+    // The harness authorizes pass-through by the title set here. These tests
+    // stand in for one of the listed resolver tests unless they set their own.
+    setCurrentTest(RESOLVER_PASS_THROUGH_TITLES[0]);
+  });
+
+  teardown(async () => {
+    setCurrentTest(undefined);
+    if (guard !== undefined) {
+      guard.killRemaining();
+      await guard.waitForChildrenClosed();
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  function makeGuard(guardRoot: string, plan: GuardPlan): GuardedSpawn {
+    guard = createGuardedSpawn({ root: guardRoot, plan, allowedEnvKeys: PASS_ALLOWED_ENV_KEYS });
+    return guard;
+  }
+
+  function appServerEntry(file: string): PassThroughEntry {
+    return {
+      path: file,
+      source: 'temp-root',
+      role: 'app-server',
+      args: ['app-server'],
+      envKeys: PASS_ENV_KEYS,
+    };
+  }
+
+  function shellEntry(file: string): PassThroughEntry {
+    return {
+      path: file,
+      source: 'system-shell',
+      role: 'login-shell',
+      args: SHELL_ARGS,
+      envKeys: PASS_ENV_KEYS,
+    };
+  }
+
+  function appServerOptions(cwd: string): childProcess.SpawnOptions {
+    return {
+      shell: false,
+      env: { PATH: cwd, HOME: cwd, SHELL: cwd },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      cwd,
+    };
+  }
+
+  function shellOptions(env: Record<string, string>): childProcess.SpawnOptions {
+    return { shell: false, env, stdio: ['ignore', 'pipe', 'ignore'], cwd: root };
+  }
+
+  function writeStandIn(file: string): void {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.chmodSync(file, 0o755);
+  }
+
+  function assertRefused(fake: GuardedSpawn, start: () => unknown, reason: RegExp): void {
+    assert.throws(start, /guarded spawn refused/);
+    const problems = fake.violations.join('; ');
+    assert.ok(
+      fake.violations.some((problem) => reason.test(problem)),
+      `expected ${reason}: ${problems}`,
+    );
+    assert.throws(() => fake.assertClean(), /guarded spawn violations/);
+    assert.deepEqual(fake.starts, []);
+    assert.deepEqual(fake.children, []);
+  }
+
+  test('A pass-through entry outside the test root is refused and nothing starts', () => {
+    const outside = UNPLANNED_ABSOLUTE_PATH;
+    const fake = makeGuard(root, { passThrough: [appServerEntry(outside)] });
+    const start = () => fake.spawn(outside, ['app-server'], appServerOptions(root));
+    assertRefused(fake, start, /outside the test root/);
+  });
+
+  test('A pass-through path through a symlink that leaves the test root is refused', () => {
+    const inner = path.join(root, 'inner');
+    const outside = path.join(root, 'outside');
+    fs.mkdirSync(inner);
+    writeStandIn(path.join(outside, 'codex'));
+    fs.symlinkSync(outside, path.join(inner, 'linked'), 'junction');
+    const requested = path.join(inner, 'linked', 'codex');
+    const fake = makeGuard(inner, { passThrough: [appServerEntry(requested)] });
+    const start = () => fake.spawn(requested, ['app-server'], appServerOptions(inner));
+    assertRefused(fake, start, /resolves outside the test root/);
+  });
+
+  test('A pass-through entry under a test root that is itself a symlink is refused', () => {
+    const elsewhere = path.join(root, 'elsewhere');
+    writeStandIn(path.join(elsewhere, 'codex'));
+    const linkedRoot = path.join(root, 'linked-root');
+    fs.symlinkSync(elsewhere, linkedRoot, 'junction');
+    const requested = path.join(linkedRoot, 'codex');
+    const fake = makeGuard(linkedRoot, { passThrough: [appServerEntry(requested)] });
+    const start = () => fake.spawn(requested, ['app-server'], appServerOptions(linkedRoot));
+    assertRefused(fake, start, /test root is a symbolic link/);
+  });
+
+  test('The approved shell with arguments other than its entry is refused', () => {
+    const shell = APPROVED_SHELLS[0];
+    const fake = makeGuard(root, { passThrough: [shellEntry(shell)] });
+    const env = { PATH: root, HOME: root, SHELL: shell };
+    const start = () => fake.spawn(shell, ['-c', 'command -v codex; id'], shellOptions(env));
+    assertRefused(fake, start, /unexpected arguments/);
+  });
+
+  test('The approved shell with an environment key outside its entry is refused', () => {
+    const shell = APPROVED_SHELLS[0];
+    const fake = makeGuard(root, { passThrough: [shellEntry(shell)] });
+    const env = { PATH: root, HOME: root, SHELL: shell, NVM_DIR: root };
+    const start = () => fake.spawn(shell, SHELL_ARGS, shellOptions(env));
+    assertRefused(fake, start, /environment keys differ/);
+  });
+
+  test('A shell other than the approved bash is refused', () => {
+    const other = '/bin/sh';
+    const fake = makeGuard(root, { passThrough: [shellEntry(other)] });
+    const env = { PATH: root, HOME: root, SHELL: other };
+    const start = () => fake.spawn(other, ['-c', 'command -v codex'], shellOptions(env));
+    assertRefused(fake, start, /not the approved shell/);
+  });
+
+  test('Bare codex is never pass-through: it stays a planned fake or ENOENT', async () => {
+    const entry: PassThroughEntry = { ...appServerEntry(root), path: 'codex' };
+    const planned = makeGuard(root, { codex: { kind: 'enoent' }, passThrough: [entry] });
+    const child = planned.spawn('codex', ['app-server'], appServerOptions(root));
+    const [error] = (await once(child, 'error')) as [NodeJS.ErrnoException];
+    assert.equal(error.code, 'ENOENT');
+    assert.deepEqual(planned.starts, [{ requested: 'codex', mapped: 'enoent' }]);
+    assert.deepEqual(planned.children, []);
+    assert.ok(planned.violations.some((problem) => /bare codex/.test(problem)));
+    assert.throws(() => planned.assertClean(), /guarded spawn violations/);
+
+    const unplanned = makeGuard(root, { passThrough: [entry] });
+    const start = () => unplanned.spawn('codex', ['app-server'], appServerOptions(root));
+    assertRefused(unplanned, start, /bare codex/);
+  });
+
+  test('A pass-through entry declared outside the listed resolver tests is refused', function () {
+    setCurrentTest(this.test?.title);
+    const standIn = path.join(root, 'codex');
+    writeStandIn(standIn);
+    const fake = makeGuard(root, { passThrough: [appServerEntry(standIn)] });
+    const start = () => fake.spawn(standIn, ['app-server'], appServerOptions(root));
+    assertRefused(fake, start, /outside the listed resolver tests/);
+  });
+
+  test('An approved stand-in in the test root starts once and is recorded', async () => {
+    const standIn = path.join(root, 'bin', 'codex');
+    writeStandIn(standIn);
+    const fake = makeGuard(root, { passThrough: [appServerEntry(standIn)] });
+    const start = () => fake.spawn(standIn, ['app-server'], appServerOptions(root));
+    if (POSIX_PASS_THROUGH) {
+      const child = start();
+      await fake.children[0].closed;
+      assert.equal(child.spawnfile, standIn);
+      assert.deepEqual(fake.starts, [{ requested: standIn, mapped: 'pass-through' }]);
+      assert.equal(fake.children.length, 1);
+      assert.equal(fake.children[0].env.ELECTRON_RUN_AS_NODE, undefined);
+      fake.assertClean();
+    } else {
+      // Windows has no approved shell or executable bits: every pass-through
+      // start is refused there.
+      assertRefused(fake, start, /pass-through is POSIX-only/);
+    }
   });
 });
 

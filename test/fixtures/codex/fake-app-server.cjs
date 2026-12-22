@@ -59,7 +59,12 @@ function onRequest(lines, message) {
     return;
   }
   if (behaviour === 'close-stdin' && message.method === 'initialize') {
-    process.stdin.once('close', () => log('stdin closed'));
+    // libuv never closes fds 0-2 when their stream is destroyed, so close fd 0
+    // here: the parent's next write must fail as it does for a real process.
+    process.stdin.once('close', () => {
+      fs.closeSync(0);
+      log('stdin closed');
+    });
     lines.close();
     process.stdin.destroy();
     stayAlive();
