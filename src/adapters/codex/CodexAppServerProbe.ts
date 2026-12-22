@@ -36,6 +36,7 @@
 
 import { z } from 'zod';
 import type { AgentId, ProviderId } from '../../core/usage/NativeUsageTaxonomy';
+import type { CodexGatedProbeMarkers } from './CodexStatusSource';
 
 // ---------------------------------------------------------------------------
 // Runner seam — the only place a process is spawned. The probe drives the
@@ -132,6 +133,9 @@ export interface CodexAppServerProbeOptions {
   // The environment the allowlist reads from; tests pass a fixed map so the
   // child's environment never depends on the machine running them.
   readonly hostEnv?: NodeJS.ProcessEnv;
+  // The current sanitized markers at each stage reached and each I/O event, so
+  // a cancelled run, which returns no result, still tells how far it got.
+  readonly onProgress?: (markers: CodexGatedProbeMarkers) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -303,6 +307,7 @@ export class CodexAppServerProbe {
   private readonly timeoutMs: number;
   private readonly cwd?: string;
   private readonly hostEnv: NodeJS.ProcessEnv;
+  private readonly onProgress?: (markers: CodexGatedProbeMarkers) => void;
 
   public constructor(options: CodexAppServerProbeOptions) {
     this.runner = options.runner;
@@ -311,6 +316,7 @@ export class CodexAppServerProbe {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.cwd = options.cwd;
     this.hostEnv = options.hostEnv ?? process.env;
+    this.onProgress = options.onProgress;
   }
 
   // Cancellation follows standard AbortSignal semantics. Once `signal` aborts
@@ -331,9 +337,20 @@ export class CodexAppServerProbe {
     // round 12: count raw stdout chunks + capture the child-exit bucket.
     let stdoutChunks = 0;
     let exitBucket: CodexProbeExitBucket = 'none';
+    // Track the furthest stage reached. On a timeout the current
+    // value tells us WHERE the exchange hung (initialize vs rateLimits).
+    let stage: CodexProbeStage = 'spawn_attempted';
+    const progress = (): void => {
+      this.onProgress?.({ stage, ioStage, sawStderr, stdoutChunks, exitBucket });
+    };
+    const reach = (next: CodexProbeStage): void => {
+      stage = next;
+      progress();
+    };
     const onIo = (event: CodexProbeIoEvent): void => {
       if (event === 'stderr_chunk') {
         sawStderr = true;
+        progress();
         return;
       }
       if (event === 'stdout_chunk_received') {
@@ -342,6 +359,7 @@ export class CodexAppServerProbe {
       if (IO_STAGE_RANK[event] > IO_STAGE_RANK[ioStage]) {
         ioStage = event;
       }
+      progress();
     };
 
     const request: CodexProbeRunRequest = {
@@ -357,9 +375,7 @@ export class CodexAppServerProbe {
       ...(signal !== undefined ? { signal } : {}),
     };
 
-    // Track the furthest stage reached. On a timeout the current
-    // value tells us WHERE the exchange hung (initialize vs rateLimits).
-    let stage: CodexProbeStage = 'spawn_attempted';
+    progress();
 
     // Fold the live I/O markers into every failure result/diagnostic.
     const settleFail = (
@@ -391,7 +407,7 @@ export class CodexAppServerProbe {
       }
       return settleFail('codex_probe_failed', undefined, 'no_stdio');
     }
-    stage = 'spawned';
+    reach('spawned');
 
     let killed = false;
     const killOnce = (): void => {
@@ -410,22 +426,22 @@ export class CodexAppServerProbe {
         method: 'initialize',
         params: { clientInfo: { name: 'tokengauge', version: this.extensionVersion } },
       });
-      stage = 'initialize_sent';
+      reach('initialize_sent');
       const initialize = await this.withTimeout(exchange.readResult(1), signal);
-      stage = 'initialize_received';
+      reach('initialize_received');
       const codexVersion = fingerprintFromInitialize(initialize);
 
       // Never send the backend-touching status call once cancelled.
       signal?.throwIfAborted();
       // (2) initialized notification.
       exchange.writeLine({ jsonrpc: '2.0', method: 'initialized' });
-      stage = 'initialized_sent';
+      reach('initialized_sent');
 
       // (3) the ONE status call. NEVER account/read, NEVER thread/*.
       exchange.writeLine({ jsonrpc: '2.0', id: 2, method: 'account/rateLimits/read', params: {} });
-      stage = 'ratelimits_sent';
+      reach('ratelimits_sent');
       const rawRateLimits = await this.withTimeout(exchange.readResult(2), signal);
-      stage = 'ratelimits_received';
+      reach('ratelimits_received');
 
       const parsed = CodexRateLimitsSchema.safeParse(rawRateLimits);
       if (!parsed.success) {
@@ -435,7 +451,7 @@ export class CodexAppServerProbe {
       if (windows === null || (windows.primary === undefined && windows.secondary === undefined)) {
         return settleFail('codex_protocol_drift', killOnce, stage);
       }
-      stage = 'parsed';
+      reach('parsed');
 
       killOnce();
       const planType = parsed.data.rateLimits?.planType;

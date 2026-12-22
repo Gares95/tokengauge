@@ -7,9 +7,14 @@
 // Node fake app-servers.
 
 import * as assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import {
+  type CodexProbeAttemptSnapshot,
+  createCodexProbeAttemptRecorder,
+} from '../../../src/adapters/codex/CodexProbeAttemptRecorder';
 import * as claudeGateModule from '../../../src/cockpit/ClaudeSnapshotStabilityGate';
 import { type CockpitRuntime, createCockpitRuntime } from '../../../src/cockpit/CockpitRuntime';
 import * as passModule from '../../../src/cockpit/CockpitStabilizationPass';
@@ -27,10 +32,14 @@ import {
   formatCockpitStatusBarText,
 } from '../../../src/status/StatusBarUsageItem';
 import {
+  cleanupEvidenceSeen,
   createGuardedProbeRun,
   createGuardedSpawn,
   type FakeAppServerBehaviour,
   type GuardedSpawn,
+  type GuardedSpawnOptions,
+  OWNS_PROCESS_GROUPS,
+  recordAttemptCalls,
 } from '../../_helpers/fakeCodexSpawn';
 
 const NOW_MS = Date.parse('2026-06-11T12:00:00.000Z');
@@ -966,5 +975,250 @@ suite('Cockpit runtime — a window reset never hides a last-known Codex value',
     await pipeline.tick(NOW_MS + 75 * SECOND);
     assert.equal(failed.card.freshness, 'degraded', 'a held value is last known');
     assert.ok(!JSON.stringify(pipeline.posts).includes('lastKnown'));
+  });
+});
+
+const RATE_LIMITS_LINE = 'method account/rateLimits/read';
+const WAIT_STEP_MS = 25;
+const WAIT_BOUND_MS = 5_000;
+
+async function waitFor(condition: () => boolean, boundMs = WAIT_BOUND_MS): Promise<boolean> {
+  const deadline = Date.now() + boundMs;
+  while (Date.now() < deadline) {
+    if (condition()) return true;
+    await new Promise((resolve) => setTimeout(resolve, WAIT_STEP_MS));
+  }
+  return condition();
+}
+
+function childLog(fake: GuardedSpawn, index: number): string[] {
+  const entry = fake.children[index];
+  if (entry === undefined || !fs.existsSync(entry.logPath)) return [];
+  return fs.readFileSync(entry.logPath, 'utf8').split('\n').filter(Boolean);
+}
+
+async function settled<T>(pending: Promise<T>): Promise<{ value: T } | { error: unknown }> {
+  try {
+    return { value: await pending };
+  } catch (error) {
+    return { error };
+  }
+}
+
+function assertAborted(outcome: { value: unknown } | { error: unknown }): void {
+  assert.ok('error' in outcome, 'the attempt must reject');
+  assert.equal((outcome.error as Error).name, 'AbortError');
+}
+
+interface SinkEntry {
+  readonly ruleId: string;
+  readonly status: string;
+  readonly severity: string;
+  readonly details?: Readonly<Record<string, unknown>>;
+}
+
+// The probe evidence time follows the pipeline's fake clock.
+const atNow = { now: (): Date => new Date(NOW_MS) };
+
+suite('Cockpit runtime — Codex probe attempt diagnostics', () => {
+  const processGuards: { readonly fake: GuardedSpawn; readonly root: string }[] = [];
+
+  function startGuard(
+    behaviour: FakeAppServerBehaviour,
+    killFault?: GuardedSpawnOptions['killFault'],
+  ): GuardedSpawn {
+    const guardRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-codex-attempt-'));
+    const fake = createGuardedSpawn({
+      root: guardRoot,
+      plan: { codex: { kind: 'app-server', behaviour } },
+      allowedEnvKeys: ['PATH', 'HOME', 'SHELL'],
+      ...(killFault !== undefined ? { killFault } : {}),
+    });
+    processGuards.push({ fake, root: guardRoot });
+    return fake;
+  }
+
+  teardown(async () => {
+    for (const runtime of runtimes.splice(0)) runtime.dispose();
+    for (const restore of restorers.splice(0).reverse()) restore();
+    for (const started of processGuards.splice(0)) {
+      try {
+        await started.fake.waitForChildrenClosed();
+        started.fake.assertClean();
+      } finally {
+        started.fake.killRemaining();
+        await started.fake.waitForChildrenClosed();
+        fs.rmSync(started.root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test('D-1 disposing mid-probe after a success reads cancelled in the same turn, never spawn_attempted, and posts nothing', async function () {
+    this.timeout(PROCESS_TEST_TIMEOUT_MS);
+    const valid = startGuard('reply');
+    const hanging = startGuard('hang-ratelimits');
+    const recorder = createCodexProbeAttemptRecorder({ now: () => new Date() });
+    const validRun = createGuardedProbeRun(valid, { ...atNow, recorder });
+    const hangingRun = createGuardedProbeRun(hanging, { ...atNow, recorder });
+    let attempts = 0;
+    const pipeline = codexPipeline([], NOW_MS, (signal) => {
+      attempts += 1;
+      return attempts === 1 ? validRun(signal) : hangingRun(signal);
+    });
+    await pipeline.tick(NOW_MS);
+    assert.equal(recorder.snapshot().outcome, 'succeeded');
+
+    const refreshing = settled(pipeline.runtime.loop.refresh('manual'));
+    const waiting = await waitFor(() => childLog(hanging, 0).includes(RATE_LIMITS_LINE));
+    assert.ok(waiting, 'the second probe never reached account/rateLimits/read');
+    const postsAtDispose = pipeline.posts.length;
+    pipeline.runtime.dispose();
+
+    const atDispose = recorder.snapshot();
+    assert.equal(atDispose.outcome, 'cancelled');
+    assert.notEqual(atDispose.stage, 'spawn_attempted');
+    assert.equal(atDispose.stage, 'ratelimits_sent');
+    assert.equal(atDispose.previousResult, 'succeeded');
+    assert.notEqual(atDispose.childCleanup, 'confirmed', 'a termination request is not cleanup');
+
+    await hanging.children[0].closed;
+    const confirmed = await waitFor(() => recorder.snapshot().childCleanup === 'confirmed');
+    assert.ok(confirmed, 'the cancelled attempt never confirmed its cleanup');
+    // The loop's refresh chain settles without rejecting; it must post nothing.
+    await refreshing;
+    assert.equal(pipeline.posts.length, postsAtDispose, 'the disposed loop posted');
+    const after = recorder.snapshot();
+    assert.equal(after.outcome, 'cancelled');
+    assert.equal(after.stage, 'ratelimits_sent');
+    assert.equal(after.previousResult, 'succeeded');
+  });
+
+  test('D-2 an abort before the child started reads idle, cancelled, cleanup not started', async function () {
+    this.timeout(PROCESS_TEST_TIMEOUT_MS);
+    const fake = startGuard('reply');
+    const recorder = createCodexProbeAttemptRecorder(atNow);
+    const controller = new AbortController();
+    const run = createGuardedProbeRun(fake, {
+      ...atNow,
+      recorder,
+      onSpawnAttempt: () => controller.abort(),
+    });
+
+    assertAborted(await settled(run(controller.signal)));
+    const snapshot = recorder.snapshot();
+    assert.equal(snapshot.outcome, 'cancelled');
+    assert.equal(snapshot.stage, 'idle');
+    assert.equal(snapshot.childCleanup, 'not_started');
+    assert.deepEqual(fake.starts, [], 'nothing was started');
+  });
+
+  test('D-2b an abort right after the start evidence reads spawned; cleanup pending until the child is seen gone', async function () {
+    this.timeout(PROCESS_TEST_TIMEOUT_MS);
+    const fake = startGuard('reply');
+    const controller = new AbortController();
+    const evidence: boolean[] = [];
+    const recorder = recordAttemptCalls(createCodexProbeAttemptRecorder(atNow), (call) => {
+      if (call.method === 'childStarted') controller.abort();
+      if (call.method === 'cleanup') {
+        const [own] = fake.children;
+        evidence.push(own !== undefined && cleanupEvidenceSeen(fake, own));
+      }
+    });
+    const run = createGuardedProbeRun(fake, { ...atNow, recorder });
+
+    assertAborted(await settled(run(controller.signal)));
+    const atReject = recorder.snapshot();
+    assert.equal(atReject.outcome, 'cancelled');
+    assert.equal(atReject.stage, 'spawned');
+    assert.equal(atReject.childCleanup, 'pending');
+    assert.deepEqual(recorder.cleanupReports(1), ['pending']);
+
+    const [own] = fake.children;
+    await own.closed;
+    const confirmed = await waitFor(() => recorder.snapshot().childCleanup === 'confirmed');
+    assert.ok(confirmed, 'cleanup was never confirmed');
+    assert.deepEqual(recorder.cleanupReports(1), ['pending', 'confirmed']);
+    assert.deepEqual(evidence, [false, true], 'confirmed only once the child was seen gone');
+    assert.deepEqual(
+      childLog(fake, 0).filter((line) => line.startsWith('method ')),
+      [],
+      'nothing was sent to the child',
+    );
+    assert.equal(recorder.snapshot().stage, 'spawned');
+  });
+
+  test('D-3 a late unconfirmed cleanup of a superseded attempt goes only to the sink', async function () {
+    this.timeout(PROCESS_TEST_TIMEOUT_MS);
+    // Refuses every group signal, so on POSIX the runner cannot confirm the
+    // group gone; Windows has no group and confirms from the child's close.
+    const refusing = startGuard('hang-ratelimits', (target) => (target < 0 ? 'EPERM' : undefined));
+    const replying = startGuard('reply');
+    const sink: SinkEntry[] = [];
+    const diagnostics = { record: (entry: SinkEntry) => sink.push(entry) };
+    const recorder = recordAttemptCalls(createCodexProbeAttemptRecorder(atNow));
+    const first = codexPipeline(
+      [],
+      NOW_MS,
+      createGuardedProbeRun(refusing, { ...atNow, recorder, diagnostics }),
+    );
+    const waiting = await waitFor(() => childLog(refusing, 0).includes(RATE_LIMITS_LINE));
+    assert.ok(waiting, 'the first probe never reached account/rateLimits/read');
+
+    first.runtime.dispose();
+    const second = codexPipeline(
+      [],
+      NOW_MS,
+      createGuardedProbeRun(replying, { ...atNow, recorder, diagnostics }),
+    );
+    await second.tick(NOW_MS);
+    assert.equal(recorder.begun(), 2);
+
+    const ended = await waitFor(() => recorder.cleanupReports(1).length === 2);
+    assert.ok(ended, 'the first attempt never reported the end of its cleanup');
+    const lateValue = OWNS_PROCESS_GROUPS ? 'unconfirmed' : 'confirmed';
+    assert.deepEqual(recorder.cleanupReports(1), ['pending', lateValue]);
+    const reports = recorder.calls.filter(
+      (call) => call.attempt === 1 && call.method === 'cleanup',
+    );
+    assert.deepEqual(
+      reports.map((call) => [call.latest, call.recorded]),
+      [
+        [1, true],
+        [2, false],
+      ],
+    );
+    const late = reports[1];
+    assert.deepEqual(late.after, late.before, 'the late report changed the newer snapshot');
+    assert.equal(recorder.snapshot().outcome, 'succeeded', 'the snapshot shows the newest attempt');
+    const unconfirmed: SinkEntry = {
+      ruleId: 'codex-probe-cleanup-unconfirmed',
+      status: 'unconfirmed',
+      severity: 'warning',
+      details: { source: 'codex-app-server' },
+    };
+    assert.deepEqual(sink, OWNS_PROCESS_GROUPS ? [unconfirmed] : []);
+  });
+
+  test('D-4 ten probes with the recorder leave no abort listener on the loop signal', async function () {
+    this.timeout(PROCESS_TEST_TIMEOUT_MS);
+    const fake = startGuard('reply');
+    const recorder = createCodexProbeAttemptRecorder(atNow);
+    const run = createGuardedProbeRun(fake, { ...atNow, recorder });
+    const signals: AbortSignal[] = [];
+    const pipeline = codexPipeline([], NOW_MS, (signal) => {
+      signals.push(signal);
+      return run(signal);
+    });
+    await pipeline.tick(NOW_MS);
+    for (let probe = 1; probe <= 10; probe += 1) {
+      if (probe > 1) await pipeline.runtime.loop.refresh('manual');
+      assert.equal(signals.length, probe);
+      assert.equal(getEventListeners(signals[0], 'abort').length, 0, `after probe ${probe}`);
+      const snapshot: CodexProbeAttemptSnapshot = recorder.snapshot();
+      assert.equal(snapshot.outcome, 'succeeded', `probe ${probe}`);
+      assert.equal(snapshot.previousResult, probe === 1 ? 'none' : 'succeeded', `probe ${probe}`);
+    }
+    assert.equal(new Set(signals).size, 1, 'every probe gets the loop signal');
+    assert.equal(fake.starts.length, 10);
   });
 });

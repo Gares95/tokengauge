@@ -59,6 +59,7 @@ export const LIFECYCLE_TEST_TITLES: readonly string[] = [
   'A probe that fails on protocol drift ends its child and confirms cleanup',
   'After an abort no further write is even attempted through the exchange',
   'The login-shell lookup leads no process group and an abort ends only the shell',
+  'The observer hears started once, on the app-server spawn and before any cleanup report, never for the lookup or a missing executable',
 ];
 
 export const ZERO_START_TITLES: readonly string[] = [LIFECYCLE_TEST_TITLES[2]];
@@ -705,5 +706,63 @@ suite('Codex process lifecycle — guarded Node fakes', () => {
     // Only the extension-PATH miss reaches the observer; the lookup never does.
     assert.deepEqual(cleanup.reports, ['not_started']);
     assert.equal(fake.children.length, 1, 'codex is never started');
+  });
+
+  test(LIFECYCLE_TEST_TITLES[17], async () => {
+    const shell = fakeShellPath(root);
+    const codex = fakeCodexPath(path.join(root, 'bin'));
+    const fake = makeGuard({
+      codex: { kind: 'enoent' },
+      shell: { path: shell, behaviour: `print ${codex}` },
+      paths: { [codex]: { kind: 'app-server', behaviour: 'reply' } },
+    });
+    const events: string[] = [];
+    const childAtStarted: (string | undefined)[] = [];
+    const observer: CodexChildObserver = {
+      started() {
+        events.push('started');
+        const latest = fake.children.at(-1);
+        childAtStarted.push(latest?.pid !== undefined ? latest.requested : undefined);
+      },
+      cleanup(value) {
+        events.push(value);
+      },
+    };
+
+    // Nothing to start: no SHELL for the lookup, and no codex under this HOME.
+    const missing = await runGuardedExchange(
+      request({ env: { PATH: root, HOME: path.join(root, 'empty-home') } }),
+      fake,
+      observer,
+    );
+    assert.equal(missing.found, false);
+    assert.deepEqual(events, ['not_started']);
+    assert.deepEqual(fake.starts, [{ requested: 'codex', mapped: 'enoent' }]);
+
+    events.length = 0;
+    const found = await runGuardedExchange(
+      request({ env: { PATH: root, HOME: root, SHELL: shell } }),
+      fake,
+      observer,
+    );
+    assert.equal(found.found, true);
+    assert.equal(found.cliResolver, 'user_shell');
+    assert.deepEqual(fake.starts.slice(1), [
+      { requested: 'codex', mapped: 'enoent' },
+      { requested: shell, mapped: 'fake-login-shell' },
+      { requested: codex, mapped: 'fake-app-server' },
+    ]);
+    // The extension-PATH miss, then the app-server's spawn event; the lookup
+    // child, which also started, never reached the observer.
+    assert.deepEqual(events, ['not_started', 'started']);
+    assert.deepEqual(childAtStarted, [codex]);
+
+    found.kill();
+    const [own] = fake.children.filter((entry) => entry.requested === codex);
+    assert.ok(own !== undefined);
+    const ended = (): boolean => events.includes('confirmed') || events.includes('unconfirmed');
+    assert.ok(await waitFor(ended, CLEANUP_WAIT_MS));
+    await own.closed;
+    assert.deepEqual(events, ['not_started', 'started', 'pending', 'confirmed']);
   });
 });

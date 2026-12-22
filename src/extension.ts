@@ -11,7 +11,10 @@
  * the internal test seam used to inspect sanitized extension-host state.
  */
 import * as vscode from 'vscode';
-import type { CodexProbeCwdLabel } from './adapters/codex/codexProbeRun';
+import {
+  codexProbeDiagnosticsLines,
+  createCodexProbeAttemptRecorder,
+} from './adapters/codex/CodexProbeAttemptRecorder';
 import {
   GaugeCockpitViewProvider as GaugeCockpitViewProviderClass,
   type GaugeCockpitViewProviderTestState,
@@ -45,26 +48,6 @@ let lastActivationMs: number | undefined;
 // consent gate spawns no codex process. Module-scope so it survives across the
 // activate() return value closure.
 let cockpitCodexSpawnCount = 0;
-// The SANITIZED stage the most recent Codex probe reached
-// (spawned / initialize_sent / ratelimits_sent / completed / cli_not_found / …).
-// Surfaced in Cockpit Diagnostics so an installed-VSIX timeout is diagnosable —
-// it tells WHERE the exchange hung. Closed-set label only; never a payload/path.
-let cockpitCodexLastProbeStage: import('./adapters/codex/CodexAppServerProbe').CodexProbeStage =
-  'idle';
-// round 9: the furthest child-process I/O milestone + whether stderr was seen.
-let cockpitCodexLastProbeIoStage: import('./adapters/codex/CodexAppServerProbe').CodexProbeIoStage =
-  'none';
-let cockpitCodexLastProbeSawStderr = false;
-// round 12: stdout chunk count + child-exit bucket — distinguish a no-output hang
-// (0 chunks, exit 'none') from a child that exited early (wrong binary / startup error).
-let cockpitCodexLastProbeStdoutChunks = 0;
-let cockpitCodexLastProbeExitBucket: import('./adapters/codex/CodexAppServerProbe').CodexProbeExitBucket =
-  'none';
-let cockpitCodexCliResolver: import('./adapters/codex/CodexAppServerProbe').CodexCliResolverLabel =
-  'not_found';
-let cockpitCodexCliResolverStage: import('./adapters/codex/CodexAppServerProbe').CodexCliResolverStage =
-  'nvm_not_found';
-let cockpitCodexProbeCwdLabel: CodexProbeCwdLabel = 'unset';
 
 export interface TokenGaugeTestApi {
   readonly configService: ConfigService | undefined;
@@ -154,6 +137,9 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
   let codexRetentionGate:
     | import('./cockpit/CodexProbeRetentionGate').CodexProbeRetentionGate
     | undefined;
+  // One per session, shared by every loop: a replaced loop's late events cannot
+  // overwrite the attempt of the loop that replaced it.
+  const codexProbeAttempts = createCodexProbeAttemptRecorder({ now: () => new Date() });
 
   // Snapshot the cockpit-sensitive config so the loop is rebuilt on change of any
   // of these (the supervisor-rebuild-on-config-change precedent above).
@@ -272,22 +258,7 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
         onSpawnAttempt: () => {
           cockpitCodexSpawnCount += 1;
         },
-        // Sanitized stage + I/O markers for Cockpit Diagnostics (closed-set
-        // labels + a boolean; never raw output).
-        onMarkers: (markers) => {
-          cockpitCodexLastProbeStage = markers.stage;
-          cockpitCodexLastProbeIoStage = markers.ioStage;
-          cockpitCodexLastProbeSawStderr = markers.sawStderr;
-          cockpitCodexLastProbeStdoutChunks = markers.stdoutChunks;
-          cockpitCodexLastProbeExitBucket = markers.exitBucket;
-        },
-        onCliResolver: (resolver, stage) => {
-          cockpitCodexCliResolver = resolver;
-          cockpitCodexCliResolverStage = stage;
-        },
-        onCwdLabel: (label) => {
-          cockpitCodexProbeCwdLabel = label;
-        },
+        recorder: codexProbeAttempts,
       }),
       probeEnabled: cockpitProbeEnabled,
       pollIntervalSeconds: ((): number => {
@@ -412,6 +383,7 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
       // settings yet the probe runs) is diagnosable. Scope LABEL only — never the
       // raw value, a path, an account, or a session id.
       const codexProbeScope = codexProbeScopeOf();
+      const codexAttempt = codexProbeAttempts.snapshot();
       diagnostics.record({
         ruleId: 'cockpit-diagnostics',
         status: loopSnap?.lastRefreshRuleId ?? 'cockpit-refresh-pending',
@@ -427,14 +399,14 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
           viewVisible: viewSnap?.visible ?? false,
           codexProbeEnabled: codexSnap?.probeEnabled ?? false,
           codexProbeEffectiveScope: codexProbeScope,
-          codexProbeLastStage: cockpitCodexLastProbeStage,
-          codexProbeLastIoStage: cockpitCodexLastProbeIoStage,
-          codexProbeSawStderr: cockpitCodexLastProbeSawStderr,
-          codexProbeStdoutChunks: cockpitCodexLastProbeStdoutChunks,
-          codexProbeExitBucket: cockpitCodexLastProbeExitBucket,
-          codexProbeCwd: cockpitCodexProbeCwdLabel,
-          codexCliResolver: cockpitCodexCliResolver,
-          codexCliResolverStage: cockpitCodexCliResolverStage,
+          codexProbeLastStage: codexAttempt.stage,
+          codexProbeLastIoStage: codexAttempt.ioStage,
+          codexProbeSawStderr: codexAttempt.sawStderr,
+          codexProbeStdoutChunks: codexAttempt.stdoutChunks,
+          codexProbeExitBucket: codexAttempt.exitBucket,
+          codexProbeCwd: codexAttempt.cwdLabel,
+          codexCliResolver: codexAttempt.cliResolver,
+          codexCliResolverStage: codexAttempt.cliResolverStage,
           codexHasLastKnownValid: codexSnap?.hasLastKnownValid ?? false,
           codexRetentionStep: codexSnap?.lastStepRuleId ?? 'codex_retention_idle',
           codexRetentionReason: codexSnap?.lastAppliedReason ?? 'none',
@@ -464,14 +436,7 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
         `- claude card visible: ${cfg.snapshot()['tokenGauge.display.cards.claude.visible'] === true}`,
         `- codex card visible: ${cfg.snapshot()['tokenGauge.display.cards.codex.visible'] === true}`,
         `- codex probe effective scope: ${codexProbeScope}`,
-        `- codex probe last stage: ${cockpitCodexLastProbeStage}`,
-        `- codex probe io stage: ${cockpitCodexLastProbeIoStage}`,
-        `- codex probe stderr seen: ${cockpitCodexLastProbeSawStderr}`,
-        `- codex probe stdout chunks: ${cockpitCodexLastProbeStdoutChunks}`,
-        `- codex probe child exit: ${cockpitCodexLastProbeExitBucket}`,
-        `- codex probe cwd: ${cockpitCodexProbeCwdLabel}`,
-        `- codex cli resolver: ${cockpitCodexCliResolver}`,
-        `- codex cli resolver stage: ${cockpitCodexCliResolverStage}`,
+        ...codexProbeDiagnosticsLines(codexAttempt),
         `- codex probe env: HOME=${process.env.HOME !== undefined} XDG_RUNTIME_DIR=${process.env.XDG_RUNTIME_DIR !== undefined} LANG=${process.env.LANG !== undefined} SHELL=${process.env.SHELL !== undefined} PATH=${(process.env.PATH ?? '').length > 0}`,
         `- cockpit view resolved: ${viewSnap?.resolved ?? false}`,
         `- cockpit view visible: ${viewSnap?.visible ?? false}`,
@@ -648,17 +613,20 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
               vscode.workspace
                 .getConfiguration('tokenGauge')
                 .inspect<boolean>('providers.codex.nativeStatusProbe'),
-            codexProbeState: () => ({
-              loop: cockpitLoop?.diagnosticsSnapshot(),
-              retention: codexRetentionGate?.diagnosticsSnapshot(),
-              lastProbeStage: cockpitCodexLastProbeStage,
-              lastProbeIoStage: cockpitCodexLastProbeIoStage,
-              sawStderr: cockpitCodexLastProbeSawStderr,
-              stdoutChunks: cockpitCodexLastProbeStdoutChunks,
-              exitBucket: cockpitCodexLastProbeExitBucket,
-              cliResolver: cockpitCodexCliResolver,
-              cliResolverStage: cockpitCodexCliResolverStage,
-            }),
+            codexProbeState: () => {
+              const attempt = codexProbeAttempts.snapshot();
+              return {
+                loop: cockpitLoop?.diagnosticsSnapshot(),
+                retention: codexRetentionGate?.diagnosticsSnapshot(),
+                lastProbeStage: attempt.stage,
+                lastProbeIoStage: attempt.ioStage,
+                sawStderr: attempt.sawStderr,
+                stdoutChunks: attempt.stdoutChunks,
+                exitBucket: attempt.exitBucket,
+                cliResolver: attempt.cliResolver,
+                cliResolverStage: attempt.cliResolverStage,
+              };
+            },
             now: () => new Date(),
             homedir,
             join,

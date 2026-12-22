@@ -23,10 +23,17 @@ import type {
   CodexProbeRunResult,
 } from '../../src/adapters/codex/CodexAppServerProbe';
 import {
+  type CodexProbeAttempt,
+  type CodexProbeAttemptRecorder,
+  type CodexProbeAttemptSnapshot,
+  createCodexProbeAttemptRecorder,
+} from '../../src/adapters/codex/CodexProbeAttemptRecorder';
+import {
   type CodexProbeRunDeps,
   createCodexProbeRun,
 } from '../../src/adapters/codex/codexProbeRun';
 import {
+  type CodexChildCleanup,
   type CodexChildObserver,
   type CodexSpawnDeps,
   spawnCodexAppServerExchange,
@@ -266,7 +273,8 @@ type GuardFixedDeps = 'spawnDeps' | 'hostEnv' | 'homedir' | 'cwd';
 
 // The production probe run, always through the guarded spawn with an
 // environment and home inside the guard's temp root; overrides can never
-// replace the spawn, the environment or the home.
+// replace the spawn, the environment or the home. Each run gets its own attempt
+// recorder unless the test passes one.
 export function createGuardedProbeRun(
   guard: GuardedSpawn,
   overrides: Partial<Omit<CodexProbeRunDeps, GuardFixedDeps>> = {},
@@ -277,14 +285,125 @@ export function createGuardedProbeRun(
     now: () => new Date(),
     diagnostics: { record: () => {} },
     onSpawnAttempt: () => {},
-    onMarkers: () => {},
-    onCliResolver: () => {},
-    onCwdLabel: () => {},
+    recorder: createCodexProbeAttemptRecorder({ now: () => new Date() }),
     ...overrides,
     homedir: () => guard.root,
     hostEnv: { PATH: guard.root, HOME: guard.root, SHELL: fakeShellPath(guard.root) },
     spawnDeps: { spawn: guard.spawn, kill: guard.kill },
   });
+}
+
+// One call the production orchestrator or child observer made on an attempt.
+export interface RecordedAttemptCall {
+  // 1-based, in begin order.
+  readonly attempt: number;
+  // The newest attempt when the call was made.
+  readonly latest: number;
+  readonly method: 'begin' | keyof CodexProbeAttempt;
+  readonly value?: string;
+  // What the real cleanup() returned.
+  readonly recorded?: boolean;
+  readonly before: CodexProbeAttemptSnapshot;
+  readonly after: CodexProbeAttemptSnapshot;
+}
+
+export interface RecordingAttemptRecorder extends CodexProbeAttemptRecorder {
+  readonly calls: readonly RecordedAttemptCall[];
+  begun(): number;
+  // Every cleanup value the attempt's observer reported, recorded or not.
+  cleanupReports(attempt: number): CodexChildCleanup[];
+  childStarted(attempt: number): boolean;
+}
+
+// Wraps the production recorder without deciding anything: every call goes to
+// the real attempt, whose result is returned unchanged, so generation ownership
+// alone decides what is recorded. It only notes the calls the production code
+// makes; `onCall` runs after each one.
+export function recordAttemptCalls(
+  real: CodexProbeAttemptRecorder,
+  onCall: (call: RecordedAttemptCall) => void = () => {},
+): RecordingAttemptRecorder {
+  const calls: RecordedAttemptCall[] = [];
+  let begun = 0;
+  return {
+    calls,
+    begun: () => begun,
+    cleanupReports: (attempt) =>
+      calls.flatMap((call) =>
+        call.attempt === attempt && call.method === 'cleanup'
+          ? [call.value as CodexChildCleanup]
+          : [],
+      ),
+    childStarted: (attempt) =>
+      calls.some((call) => call.attempt === attempt && call.method === 'childStarted'),
+    snapshot: () => real.snapshot(),
+    begin(): CodexProbeAttempt {
+      const before = real.snapshot();
+      const attempt = real.begin();
+      begun += 1;
+      const index = begun;
+      const note = (
+        method: RecordedAttemptCall['method'],
+        callBefore: CodexProbeAttemptSnapshot,
+        extra: Pick<RecordedAttemptCall, 'value' | 'recorded'> = {},
+      ): void => {
+        const call = {
+          attempt: index,
+          latest: begun,
+          method,
+          ...extra,
+          before: callBefore,
+          after: real.snapshot(),
+        };
+        calls.push(call);
+        onCall(call);
+      };
+      note('begin', before);
+      return {
+        progress(markers) {
+          const callBefore = real.snapshot();
+          attempt.progress(markers);
+          note('progress', callBefore, { value: markers.stage });
+        },
+        finish(outcome, markers) {
+          const callBefore = real.snapshot();
+          attempt.finish(outcome, markers);
+          note('finish', callBefore, { value: outcome });
+        },
+        cancel() {
+          const callBefore = real.snapshot();
+          attempt.cancel();
+          note('cancel', callBefore);
+        },
+        childStarted() {
+          const callBefore = real.snapshot();
+          attempt.childStarted();
+          note('childStarted', callBefore);
+        },
+        childExit(bucket) {
+          const callBefore = real.snapshot();
+          attempt.childExit(bucket);
+          note('childExit', callBefore, { value: bucket });
+        },
+        cleanup(value) {
+          const callBefore = real.snapshot();
+          const recorded = attempt.cleanup(value);
+          note('cleanup', callBefore, { value, recorded });
+          return recorded;
+        },
+        cliResolver(label, stage) {
+          const callBefore = real.snapshot();
+          attempt.cliResolver(label, stage);
+          note('cliResolver', callBefore, { value: label });
+        },
+        cwd(label) {
+          const callBefore = real.snapshot();
+          attempt.cwd(label);
+          note('cwd', callBefore, { value: label });
+        },
+      };
+    },
+  };
 }
 
 interface CheckedOptions {

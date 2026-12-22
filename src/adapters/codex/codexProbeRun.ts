@@ -3,21 +3,16 @@
 // the probe is effectively enabled; `signal` aborts when that loop is disposed
 // (probe disabled, Codex card hidden, any cockpit setting changed, or
 // deactivation): the probe then kills its child, sends nothing more, and
-// rejects before the final markers are reported with a stale outcome.
+// rejects; the attempt is recorded as cancelled, never as failed.
 //
 // The extension reaches this module only through `import()`, and the runner
 // module is imported inside the run, so spawn code stays out of activation.
 
 import * as nodePath from 'node:path';
 import type { SourceCandidate } from '../../core/cockpit/SourcePriorityResolver';
+import { CodexAppServerProbe, type CodexProbeDiagnosticLike } from './CodexAppServerProbe';
+import type { CodexProbeAttemptRecorder } from './CodexProbeAttemptRecorder';
 import {
-  CodexAppServerProbe,
-  type CodexCliResolverLabel,
-  type CodexCliResolverStage,
-  type CodexProbeDiagnosticLike,
-} from './CodexAppServerProbe';
-import {
-  type CodexGatedProbeMarkers,
   type CodexGatedProbeResult,
   codexNativeStatusBlocked,
   probeCodexNativeStatusGated,
@@ -35,9 +30,8 @@ export interface CodexProbeRunDeps {
   readonly now: () => Date;
   readonly diagnostics: CodexProbeDiagnosticLike;
   readonly onSpawnAttempt: () => void;
-  readonly onMarkers: (markers: CodexGatedProbeMarkers) => void;
-  readonly onCliResolver: (resolver: CodexCliResolverLabel, stage: CodexCliResolverStage) => void;
-  readonly onCwdLabel: (label: CodexProbeCwdLabel) => void;
+  // Session-level: one attempt per call, so diagnostics describe the latest one.
+  readonly recorder: CodexProbeAttemptRecorder;
   readonly hostEnv?: NodeJS.ProcessEnv;
   readonly spawnDeps?: CodexSpawnDeps;
   readonly timeoutMs?: number;
@@ -56,19 +50,14 @@ export function createCodexProbeRun(
 ): (signal: AbortSignal) => Promise<readonly SourceCandidate[]> {
   return async (signal: AbortSignal) => {
     const probeEnabled = deps.probeEnabled();
-    // Report the ATTEMPT immediately so Cockpit Diagnostics shows a probe is in
-    // flight even while the (up to 15s) exchange is pending; the final stage
-    // replaces it when probeCodexNativeStatusGated resolves.
-    deps.onMarkers({
-      stage: 'spawn_attempted',
-      ioStage: 'none',
-      sawStderr: false,
-      stdoutChunks: 0,
-      exitBucket: 'none',
-    });
-    deps.onCliResolver('not_found', 'nvm_not_found');
+    const attempt = deps.recorder.begin();
     const codexProbeCwd = deps.cwd ?? deps.homedir();
-    deps.onCwdLabel(labelCodexProbeCwd(codexProbeCwd, deps.homedir()));
+    attempt.cwd(labelCodexProbeCwd(codexProbeCwd, deps.homedir()));
+    // Synchronous, so both diagnostic surfaces read `cancelled` in the very turn
+    // the loop is disposed.
+    const onAbort = (): void => attempt.cancel();
+    if (signal.aborted) attempt.cancel();
+    signal.addEventListener('abort', onAbort, { once: true });
     let result: CodexGatedProbeResult;
     try {
       result = await probeCodexNativeStatusGated({
@@ -80,10 +69,31 @@ export function createCodexProbeRun(
                 deps.onSpawnAttempt();
                 const runnerModule = await import('./spawnCodexAppServer.js');
                 const runResult = await runnerModule.spawnCodexAppServerExchange(
-                  request,
+                  {
+                    ...request,
+                    onExit: (bucket) => {
+                      request.onExit?.(bucket);
+                      attempt.childExit(bucket);
+                    },
+                  },
                   deps.spawnDeps ?? runnerModule.DEFAULT_CODEX_SPAWN_DEPS,
+                  {
+                    started: () => attempt.childStarted(),
+                    cleanup: (value) => {
+                      // A newer attempt owns the diagnostics; a failed cleanup of
+                      // this one must still be told somewhere.
+                      if (!attempt.cleanup(value) && value === 'unconfirmed') {
+                        deps.diagnostics.record({
+                          ruleId: 'codex-probe-cleanup-unconfirmed',
+                          status: 'unconfirmed',
+                          severity: 'warning',
+                          details: { source: 'codex-app-server' },
+                        });
+                      }
+                    },
+                  },
                 );
-                deps.onCliResolver(
+                attempt.cliResolver(
                   runResult.cliResolver ?? 'not_found',
                   runResult.cliResolverStage ?? 'nvm_not_found',
                 );
@@ -97,6 +107,7 @@ export function createCodexProbeRun(
               cwd: codexProbeCwd,
               hostEnv: deps.hostEnv,
               timeoutMs: deps.timeoutMs,
+              onProgress: attempt.progress,
             })
           : undefined,
         now: deps.now,
@@ -105,6 +116,7 @@ export function createCodexProbeRun(
       // Cancelled: the loop that asked for this probe is gone.
       if (signal.aborted) throw error;
       // Any other exception is a failed attempt, never a skipped poll.
+      attempt.finish('failed');
       const blocked = codexNativeStatusBlocked('codex_probe_failed');
       return [
         {
@@ -114,8 +126,10 @@ export function createCodexProbeRun(
           unavailableReason: blocked.unavailableReason,
         },
       ];
+    } finally {
+      signal.removeEventListener('abort', onAbort);
     }
-    deps.onMarkers({
+    attempt.finish(result.ok ? 'succeeded' : 'failed', {
       stage: result.stage,
       ioStage: result.ioStage,
       sawStderr: result.sawStderr,

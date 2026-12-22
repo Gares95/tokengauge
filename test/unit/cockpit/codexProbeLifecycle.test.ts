@@ -22,6 +22,8 @@ import { getEventListeners } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { createCodexProbeAttemptRecorder } from '../../../src/adapters/codex/CodexProbeAttemptRecorder';
+import type { CodexChildCleanup } from '../../../src/adapters/codex/spawnCodexAppServer';
 import { type CockpitRuntime, createCockpitRuntime } from '../../../src/cockpit/CockpitRuntime';
 import type { SourceCandidate } from '../../../src/core/cockpit/SourcePriorityResolver';
 import type { AgentId } from '../../../src/core/usage/NativeUsageTaxonomy';
@@ -31,6 +33,8 @@ import {
   type FakeAppServerBehaviour,
   type GuardedChild,
   type GuardedSpawn,
+  type RecordingAttemptRecorder,
+  recordAttemptCalls,
 } from '../../_helpers/fakeCodexSpawn';
 
 const ALLOWED_ENV_KEYS = ['PATH', 'HOME', 'SHELL'];
@@ -187,12 +191,18 @@ interface RuntimeOptions {
   readonly configuredAgents?: readonly AgentId[];
   readonly onSpawnAttempt?: () => void;
   readonly onProbe?: (signal: AbortSignal, attempt: Promise<readonly SourceCandidate[]>) => void;
+  readonly recorder?: RecordingAttemptRecorder;
+  readonly sink?: unknown[];
 }
 
 function makeRuntime(options: RuntimeOptions): CockpitRuntime {
   const probeRun = createGuardedProbeRun(options.guard, {
     probeEnabled: () => options.probeEnabled,
     onSpawnAttempt: options.onSpawnAttempt ?? (() => {}),
+    ...(options.recorder !== undefined ? { recorder: options.recorder } : {}),
+    ...(options.sink !== undefined
+      ? { diagnostics: { record: (entry: unknown) => options.sink?.push(entry) } }
+      : {}),
   });
   const runtime = createCockpitRuntime({
     snapshotPaths: [],
@@ -242,6 +252,86 @@ async function settle<T>(pending: Promise<T>): Promise<{ value: T } | { error: u
     return { value: await pending };
   } catch (error) {
     return { error };
+  }
+}
+
+// The production recorder behind a wrapper that only notes the calls the
+// production orchestrator and child observer make. A fixed clock keeps each
+// call's before and after snapshots comparable.
+function recordingRecorder(): RecordingAttemptRecorder {
+  return recordAttemptCalls(createCodexProbeAttemptRecorder({ now: () => new Date(0) }));
+}
+
+interface PrecedingCleanup {
+  readonly attempt: number;
+  readonly started: boolean;
+  readonly cleanup: CodexChildCleanup | 'none';
+}
+
+function lastCleanup(
+  recorder: RecordingAttemptRecorder,
+  attempt: number,
+): CodexChildCleanup | 'none' {
+  return recorder.cleanupReports(attempt).at(-1) ?? 'none';
+}
+
+// Notes, just before each child starts, the cleanup every preceding attempt
+// has reported so far.
+function noteCleanupAtStart(
+  fake: GuardedSpawn,
+  recorder: RecordingAttemptRecorder,
+  atStart: PrecedingCleanup[][],
+): GuardedSpawn {
+  const spawn = (command: string, args: readonly string[], options: SpawnOptions) => {
+    atStart.push(
+      Array.from({ length: recorder.begun() - 1 }, (_, index) => ({
+        attempt: index + 1,
+        started: recorder.childStarted(index + 1),
+        cleanup: lastCleanup(recorder, index + 1),
+      })),
+    );
+    return fake.spawn(command, args, options);
+  };
+  return { ...fake, spawn: spawn as unknown as GuardedSpawn['spawn'] };
+}
+
+function assertCleanupUnderwayAtEveryStart(atStart: PrecedingCleanup[][], starts: number): void {
+  assert.deepEqual(
+    atStart.map((preceding) => preceding.map((entry) => entry.attempt)),
+    Array.from({ length: starts }, (_, index) => Array.from({ length: index }, (_, k) => k + 1)),
+  );
+  const stray = atStart.flatMap((preceding, index) =>
+    preceding
+      .filter((entry) => !entry.started || !['pending', 'confirmed'].includes(entry.cleanup))
+      .map((entry) => `start ${index + 1}: attempt ${entry.attempt} ${entry.cleanup}`),
+  );
+  assert.deepEqual(stray, [], 'a preceding attempt was neither pending nor confirmed');
+}
+
+async function assertEveryAttemptConfirmed(
+  recorder: RecordingAttemptRecorder,
+  attempts: number,
+): Promise<void> {
+  const numbers = Array.from({ length: attempts }, (_, index) => index + 1);
+  // The runner reports `unconfirmed` once its 2 s bound passes without evidence.
+  const reported = (attempt: number): boolean =>
+    ['confirmed', 'unconfirmed'].includes(lastCleanup(recorder, attempt));
+  const ended = await waitFor(() => numbers.every(reported));
+  assert.ok(ended, 'an attempt never reported the end of its cleanup');
+  assert.deepEqual(
+    numbers.map((attempt) => lastCleanup(recorder, attempt)),
+    numbers.map(() => 'confirmed'),
+  );
+}
+
+// Superseded attempts may still report, but never change the record of the
+// newest one.
+function assertSnapshotFollowsNewest(recorder: RecordingAttemptRecorder): void {
+  for (const call of recorder.calls) {
+    if (call.attempt === call.latest) continue;
+    const label = `attempt ${call.attempt} ${call.method} after attempt ${call.latest}`;
+    assert.deepEqual(call.after, call.before, `${label} changed the snapshot`);
+    if (call.method === 'cleanup') assert.equal(call.recorded, false, `${label} was recorded`);
   }
 }
 
@@ -366,6 +456,46 @@ suite('Codex probe lifecycle across loop disposal', () => {
     assert.deepEqual(fake.starts, [APP_SERVER_START, APP_SERVER_START]);
   });
 
+  // D-5 and D-6 carry the per-attempt cleanup states of the rebuild test above
+  // and the repeated-refresh test below, deferred from the process-group commit
+  // until the attempt recorder existed. Those two tests keep their own checks.
+  test('D-5 a settings rebuild with the probe on: every preceding attempt is cleaning up at each start and every attempt ends confirmed', async function () {
+    this.timeout(PROCESS_TEST_TIMEOUT_MS);
+    const { guard: owned } = makeFake('hang-ratelimits');
+    const recorder = recordingRecorder();
+    const atStart: PrecedingCleanup[][] = [];
+    const fake = noteCleanupAtStart(owned, recorder, atStart);
+    const sink: unknown[] = [];
+    const oldRuntime = makeRuntime({ guard: fake, probeEnabled: true, posts: [], recorder, sink });
+    const waiting = await waitFor(() => hasLogged(fake, 0, RATE_LIMITS_LINE));
+    assert.ok(waiting, 'the startup probe never reached account/rateLimits/read');
+
+    oldRuntime.dispose();
+    const newRuntime = makeRuntime({ guard: fake, probeEnabled: true, posts: [], recorder, sink });
+    const reprobed = await waitFor(() => fake.children.length === 2);
+    assert.ok(reprobed, 'the rebuilt runtime probes at once');
+    const reachedRateLimits = await waitFor(() => hasLogged(fake, 1, RATE_LIMITS_LINE));
+    assert.ok(reachedRateLimits, 'the rebuilt probe never reached account/rateLimits/read');
+    newRuntime.dispose();
+
+    assertCleanupUnderwayAtEveryStart(atStart, 2);
+    await assertEveryAttemptConfirmed(recorder, 2);
+    const superseded = recorder.calls.filter(
+      (call) => call.attempt === 1 && call.method === 'cleanup' && call.latest === 2,
+    );
+    assert.deepEqual(
+      superseded.map((call) => [call.value, call.recorded]),
+      [['confirmed', false]],
+      "the superseded attempt's late cleanup is not recorded",
+    );
+    assertSnapshotFollowsNewest(recorder);
+    const snapshot = recorder.snapshot();
+    assert.equal(snapshot.outcome, 'cancelled');
+    assert.equal(snapshot.childCleanup, 'confirmed', "the newest attempt's own cleanup");
+    assert.deepEqual(sink, [], 'no cleanup was left unconfirmed');
+    await assertEveryChildCloses(fake);
+  });
+
   // Repeated Refresh clicks are serialized by the loop's refresh chain. Each
   // one still forces its own probe (the documented, cadence-exempt manual
   // behavior), one active attempt at a time.
@@ -390,6 +520,32 @@ suite('Codex probe lifecycle across loop disposal', () => {
     assertOneActiveAttemptAtEveryStart(ownership, 4);
     await assertEveryChildCloses(fake);
     assert.equal(posts.length, 4);
+  });
+
+  test('D-6 repeated manual refreshes: every preceding attempt is cleaning up at each start and every attempt ends confirmed', async function () {
+    this.timeout(PROCESS_TEST_TIMEOUT_MS);
+    const { guard: owned } = makeFake('reply');
+    const recorder = recordingRecorder();
+    const atStart: PrecedingCleanup[][] = [];
+    const fake = noteCleanupAtStart(owned, recorder, atStart);
+    const sink: unknown[] = [];
+    const runtime = makeRuntime({ guard: fake, probeEnabled: true, posts: [], recorder, sink });
+    await Promise.all([
+      runtime.loop.refresh('manual'),
+      runtime.loop.refresh('manual'),
+      runtime.loop.refresh('manual'),
+    ]);
+
+    assert.equal(fake.starts.length, 4, 'startup probe + one probe per manual refresh');
+    assertCleanupUnderwayAtEveryStart(atStart, 4);
+    await assertEveryAttemptConfirmed(recorder, 4);
+    assertSnapshotFollowsNewest(recorder);
+    const snapshot = recorder.snapshot();
+    assert.equal(snapshot.outcome, 'succeeded');
+    assert.equal(snapshot.previousResult, 'succeeded');
+    assert.equal(snapshot.childCleanup, 'confirmed', "the newest attempt's own cleanup");
+    assert.deepEqual(sink, [], 'no cleanup was left unconfirmed');
+    await assertEveryChildCloses(fake);
   });
 
   test('Ten probes through one runtime leave no abort listener on the loop signal', async function () {

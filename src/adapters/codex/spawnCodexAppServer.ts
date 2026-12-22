@@ -61,6 +61,9 @@ export const DEFAULT_CODEX_SPAWN_DEPS: CodexSpawnDeps = Object.freeze({
 export type CodexChildCleanup = 'not_started' | 'pending' | 'confirmed' | 'unconfirmed';
 
 export interface CodexChildObserver {
+  // Once, on the app-server child's 'spawn' event: positive evidence that it
+  // started. Never for the login-shell lookup.
+  started?(): void;
   cleanup(value: CodexChildCleanup): void;
 }
 
@@ -422,6 +425,7 @@ function spawnCodexAppServerProcess(
 
     child.once('spawn', () => {
       spawned = true;
+      observer?.started?.();
       settle({ found: true, cliResolver, cliResolverStage: foundStage, stderr, exchange, kill });
     });
   });
