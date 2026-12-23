@@ -1,9 +1,13 @@
 // The cards shown while the cockpit loop is replaced or after its setup failed,
 // one test per row of the interim-card table, built by the production
-// buildInterimCards from the settings each row names.
+// buildInterimCards from the settings each row names. `previous` is what a loop
+// had posted before; the builder never sees it, so nothing it held can return.
 
 import * as assert from 'node:assert/strict';
-import { buildInterimCards } from '../../../src/cockpit/cockpitInterimCards';
+import {
+  buildInterimCards,
+  type InterimCardSettings,
+} from '../../../src/cockpit/cockpitInterimCards';
 import {
   buildGaugeCardViewModels,
   cardsCarryCodexValue,
@@ -15,6 +19,7 @@ import {
   visibleAgentsForCardVisibility,
 } from '../../../src/cockpit/providerCardVisibility';
 import {
+  cockpitStatusIsWarning,
   formatCockpitStatusBarText,
   NEUTRAL_STATUS_BAR_TEXT,
 } from '../../../src/status/StatusBarUsageItem';
@@ -38,18 +43,17 @@ interface Interim {
   };
 }
 
+function settingsOf(input: Interim): InterimCardSettings {
+  return {
+    'tokenGauge.display.cards.claude.visible': input.visibility.claude,
+    'tokenGauge.display.cards.codex.visible': input.visibility.codex,
+    'tokenGauge.providers.codex.nativeStatusProbe': input.probeSetting,
+    'tokenGauge.claude.statuslineSnapshotPath': input.claudeSnapshotPath,
+  };
+}
+
 function interim(input: Interim): GaugeCardViewModel[] {
-  return buildInterimCards({
-    settings: {
-      'tokenGauge.display.cards.claude.visible': input.visibility.claude,
-      'tokenGauge.display.cards.codex.visible': input.visibility.codex,
-      'tokenGauge.providers.codex.nativeStatusProbe': input.probeSetting,
-      'tokenGauge.claude.statuslineSnapshotPath': input.claudeSnapshotPath,
-    },
-    setupFailed: input.setupFailed,
-    now,
-    previous: input.previous,
-  });
+  return buildInterimCards({ settings: settingsOf(input), setupFailed: input.setupFailed, now });
 }
 
 // What a working loop posted before the change: both cards with values.
@@ -80,6 +84,25 @@ function postedWithValues(): GaugeCardViewModel[] {
   });
 }
 
+// A Claude value near its limit, with a reset two hours ahead: the card's
+// subLabel carries a countdown and its risk paints the status bar warning.
+function postedNearLimit(): GaugeCardViewModel[] {
+  return buildGaugeCardViewModels({
+    candidates: [
+      {
+        sourceTier: 'statusline_snapshot',
+        producedAtMs: NOW.getTime(),
+        scope: { provider: 'anthropic', agent: 'claude-code', model: 'claude-opus-4' },
+        confidence: 'high',
+        session: { usedPct: 85, resetsAt: new Date(NOW.getTime() + 2 * 3_600_000).toISOString() },
+        model: 'claude-opus-4',
+      },
+    ],
+    configuredAgents: ['claude-code', 'codex'],
+    now,
+  });
+}
+
 function card(cards: readonly GaugeCardViewModel[], agent: string): GaugeCardViewModel {
   const found = cards.find((candidate) => candidate.agent === agent);
   assert.ok(found, `expected a ${agent} card`);
@@ -95,6 +118,17 @@ function assertNoValue(c: GaugeCardViewModel): void {
     assert.equal(gauge.usedPct, undefined, `${c.agent} carries a value`);
     assert.equal(gauge.leftPct, undefined, `${c.agent} carries a value`);
   }
+}
+
+function assertNoClaudeValue(cards: readonly GaugeCardViewModel[]): void {
+  const claude = card(cards, 'claude-code');
+  assertNoValue(claude);
+  assert.equal(claude.reason, 'no_candidate');
+  assert.equal(claude.risk, 'unavailable');
+  for (const gauge of gauges(claude)) assert.equal(gauge.subLabel, undefined, 'a reset label');
+  const bar = formatCockpitStatusBarText(cards);
+  assert.ok(!/Claude \d+%/.test(bar), `a Claude percentage in "${bar}"`);
+  assert.equal(cockpitStatusIsWarning(cards), false, 'the warning background is on');
 }
 
 const FAILED_AND_REBUILDING = [false, true] as const;
@@ -159,37 +193,43 @@ suite('Interim cards after invalidation and after a failed setup', () => {
     }
   });
 
-  test('IC-4 Claude visible, same snapshot setting, previous value: kept and marked last-known', () => {
-    const previous = { cards: postedWithValues(), claudeSnapshotPath: SNAPSHOT_SETTING };
-    for (const setupFailed of FAILED_AND_REBUILDING) {
+  test('IC-4′ a replacement after a Claude value with a countdown and a warning risk: no Claude value, no countdown, no warning', () => {
+    const previous = { cards: postedNearLimit(), claudeSnapshotPath: SNAPSHOT_SETTING };
+    const shown = card(previous.cards, 'claude-code');
+    assert.equal(shown.session.usedPct, 85);
+    assert.match(shown.session.subLabel ?? '', /resets .* · in /);
+    assert.equal(shown.risk, 'warning');
+    assert.equal(cockpitStatusIsWarning(previous.cards), true);
+    for (const visibility of [BOTH, CLAUDE_ONLY]) {
       const cards = interim({
-        visibility: CLAUDE_ONLY,
-        probeSetting: false,
-        setupFailed,
-        claudeSnapshotPath: SNAPSHOT_SETTING,
-        previous,
-      });
-      const claude = card(cards, 'claude-code');
-      assert.deepEqual(
-        gauges(claude).map((gauge) => [gauge.usedPct, gauge.state, gauge.reason]),
-        [
-          [42, 'degraded', 'native_temporarily_unavailable'],
-          [40, 'degraded', 'native_temporarily_unavailable'],
-          [30, 'degraded', 'native_temporarily_unavailable'],
-        ],
-      );
-      assert.equal(claude.freshness, 'degraded');
-      assert.equal(claude.reason, 'native_temporarily_unavailable');
-      assert.equal(formatCockpitStatusBarText(cards), 'TG: Claude 42% 5h (last known)');
-
-      const withCodex = interim({
-        visibility: BOTH,
+        visibility,
         probeSetting: true,
-        setupFailed,
+        setupFailed: false,
         claudeSnapshotPath: SNAPSHOT_SETTING,
         previous,
       });
-      assert.match(formatCockpitStatusBarText(withCodex), /^TG: Claude 42% 5h \(last known\) · /);
+      assertNoClaudeValue(cards);
+    }
+  });
+
+  test('IC-4″ the same after a failed setup, and unchanged on a later read', () => {
+    const previous = { cards: postedNearLimit(), claudeSnapshotPath: SNAPSHOT_SETTING };
+    for (const visibility of [BOTH, CLAUDE_ONLY]) {
+      const input = {
+        visibility,
+        probeSetting: true,
+        setupFailed: true,
+        claudeSnapshotPath: SNAPSHOT_SETTING,
+        previous,
+      };
+      const cards = interim(input);
+      assertNoClaudeValue(cards);
+      const later = buildInterimCards({
+        settings: settingsOf(input),
+        setupFailed: true,
+        now: () => new Date(NOW.getTime() + 6 * 3_600_000),
+      });
+      assert.deepEqual(later, cards, 'the failed-setup interim depends on no clock');
     }
   });
 

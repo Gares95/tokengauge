@@ -202,7 +202,6 @@ function makeHarness(
   const failingSetups = new Set<number>();
   let setups = 0;
   let spawnAttempts = 0;
-  let lastPosted: { cards: GaugeCardViewModel[]; claudeSnapshotPath: unknown } | undefined;
 
   let interimBy: 'interim' | 'failed' = 'interim';
   const interimCards = createInterimCardHandlers({
@@ -212,13 +211,11 @@ function makeHarness(
       'tokenGauge.providers.codex.nativeStatusProbe': h.settings.probe,
       'tokenGauge.claude.statuslineSnapshotPath': h.settings.claudeSnapshotPath,
     }),
-    post: (cards, claudeSnapshotPath) => {
-      lastPosted = { cards, claudeSnapshotPath };
+    post: (cards) => {
       posts.push({ by: interimBy, cards });
     },
     diagnostics: { record: () => {} },
     now,
-    previous: () => lastPosted,
   });
 
   const h: Harness = {
@@ -268,7 +265,6 @@ function makeHarness(
             probeEnabled,
             pollIntervalSeconds: settings.pollIntervalSeconds,
             post: (cards) => {
-              lastPosted = { cards, claudeSnapshotPath: settings.claudeSnapshotPath };
               posts.push({ by: setup, cards });
             },
             diagnostics: { record: () => {} },
@@ -425,7 +421,7 @@ suite('Cockpit loop lifecycle through the runtime and guarded fake app-servers',
     );
   });
 
-  test('LR-2 failed replacement setup with consent on: interim Codex unavailable, Claude kept as last-known, no empty list, the old loop never posts again', async function () {
+  test('LR-2 failed replacement setup with consent on: interim Codex unavailable, no Claude value kept, no empty list, the old loop never posts again', async function () {
     this.timeout(PROCESS_TEST_TIMEOUT_MS);
     const fake = makeGuard('reply');
     const h = makeHarness(fake);
@@ -458,11 +454,12 @@ suite('Cockpit loop lifecycle through the runtime and guarded fake app-servers',
     assert.equal(codex.reason, 'codex_native_status_unavailable');
     assert.equal(codex.session.usedPct, undefined, 'no Codex value carried');
     assert.equal(codex.weekly.usedPct, undefined, 'no Codex value carried');
-    const claude = claudeCard(last);
-    assert.equal(claude.session.usedPct, 42);
-    assert.equal(claude.session.state, 'degraded');
-    assert.equal(claude.reason, 'native_temporarily_unavailable');
-    assert.equal(claude.freshness, 'degraded');
+    for (const post of after) {
+      const claude = claudeCard(post);
+      assert.equal(claude.session.usedPct, undefined, `${post.by}: a Claude value was kept`);
+      assert.equal(claude.reason, 'no_candidate', `${post.by}: Claude reason`);
+      assert.equal(claude.risk, 'unavailable', `${post.by}: Claude risk`);
+    }
     assert.equal(h.lifecycle.current(), undefined);
     assert.equal(fake.starts.length, startsBefore, 'nothing probes after the failed setup');
   });

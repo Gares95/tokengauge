@@ -145,18 +145,11 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
     'tokenGauge.display.cards.codex.visible',
   ] as const satisfies readonly (keyof EffectiveConfig)[];
 
-  // The cards last handed to the view and the status bar, with the snapshot
-  // setting they were read under, so interim cards can keep a Claude value.
-  let lastPostedCards:
-    | { readonly cards: readonly GaugeCardViewModel[]; readonly claudeSnapshotPath: unknown }
-    | undefined;
-
   // Every card set reaches the view and the status bar through
   // postCockpitCards, so this follows what is published, never retention.
   let codexValuePublished = false;
 
-  function postCockpitCards(cards: GaugeCardViewModel[], claudeSnapshotPath: unknown): void {
-    lastPostedCards = { cards, claudeSnapshotPath };
+  function postCockpitCards(cards: GaugeCardViewModel[]): void {
     codexValuePublished = cardsCarryCodexValue(cards);
     cockpitProvider?.setLatestViewModels(cards);
     // The status bar mirrors the native cockpit cards (Claude
@@ -206,7 +199,6 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
     const visibleAgents = visibleAgentsForCardVisibility(cardVisibility);
     const probeEnabled = snapshot['tokenGauge.providers.codex.nativeStatusProbe'] === true;
     const cockpitProbeEnabled = codexProbeVisibleForCockpit(probeEnabled, cardVisibility);
-    const claudeSnapshotPath = snapshot['tokenGauge.claude.statuslineSnapshotPath'];
 
     const statuslinePath = cardVisibility.claude
       ? resolveStatuslineSnapshotPath({
@@ -286,7 +278,7 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
           return typeof raw === 'number' ? raw : 15;
         })(),
         post: (viewModels) => {
-          postCockpitCards(viewModels, claudeSnapshotPath);
+          postCockpitCards(viewModels);
         },
         diagnostics,
         now: () => new Date(),
@@ -305,7 +297,6 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
       post: postCockpitCards,
       diagnostics,
       now: () => new Date(),
-      previous: () => lastPostedCards,
     }),
   });
 

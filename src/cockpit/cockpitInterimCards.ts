@@ -1,19 +1,15 @@
 // The cards shown while the cockpit loop is being replaced or after its setup
 // failed, so the obsolete cards never look current. Built from the current
-// settings only: a hidden card stays hidden, no Codex value is carried over,
-// and Claude's last value is kept, marked last-known, only while Claude is
-// visible and read from the same snapshot setting. An empty list is posted only
-// when both cards are hidden; with a card visible it would show the first-run
-// screen.
+// settings only: a hidden card stays hidden and no value of either provider is
+// carried over, because a kept value would keep the reset countdown and risk of
+// a window that may already have reset, and nothing replaces the cards after a
+// failed setup. An empty list is posted only when both cards are hidden; with a
+// card visible it would show the first-run screen.
 
 import type { SourceCandidate } from '../core/cockpit/SourcePriorityResolver';
 import type { DiagnosticsEntryInput } from '../core/diagnostics/DiagnosticsService';
 import { classifyActivationFailure } from '../core/diagnostics/errors';
-import {
-  buildGaugeCardViewModels,
-  type GaugeCardViewModel,
-  markCardsTemporarilyUnavailable,
-} from './GaugeCardViewModel';
+import { buildGaugeCardViewModels, type GaugeCardViewModel } from './GaugeCardViewModel';
 import {
   codexProbeVisibleForCockpit,
   resolveProviderCardVisibility,
@@ -27,20 +23,14 @@ export interface InterimCardSettings {
   readonly 'tokenGauge.claude.statuslineSnapshotPath': unknown;
 }
 
-export interface PostedCockpitCards {
-  readonly cards: readonly GaugeCardViewModel[];
-  readonly claudeSnapshotPath: unknown;
-}
-
 export interface BuildInterimCardsOptions {
   readonly settings: InterimCardSettings;
   readonly setupFailed: boolean;
   readonly now: () => Date;
-  readonly previous?: PostedCockpitCards;
 }
 
 export function buildInterimCards(options: BuildInterimCardsOptions): GaugeCardViewModel[] {
-  const { settings, setupFailed, previous } = options;
+  const { settings, setupFailed } = options;
   const cardVisibility = resolveProviderCardVisibility({
     claude: settings['tokenGauge.display.cards.claude.visible'],
     codex: settings['tokenGauge.display.cards.codex.visible'],
@@ -74,34 +64,18 @@ export function buildInterimCards(options: BuildInterimCardsOptions): GaugeCardV
           : 'statusline_snapshot_not_configured',
     });
   }
-  const cards = buildGaugeCardViewModels({
+  return buildGaugeCardViewModels({
     candidates: blockers,
     configuredAgents: visibleAgentsForCardVisibility(cardVisibility),
     now: options.now,
   });
-  const keptClaude =
-    cardVisibility.claude &&
-    previous !== undefined &&
-    previous.claudeSnapshotPath === claudeSnapshotPath
-      ? previous.cards.find(
-          (card) =>
-            card.agent === 'claude-code' &&
-            [card.session, card.weekly, card.context].some((gauge) => gauge.usedPct !== undefined),
-        )
-      : undefined;
-  return keptClaude === undefined
-    ? cards
-    : cards.map((card) =>
-        card.agent === 'claude-code' ? markCardsTemporarilyUnavailable([keptClaude])[0] : card,
-      );
 }
 
 export interface InterimCardHandlerOptions {
   readonly readSettings: () => InterimCardSettings;
-  readonly post: (cards: GaugeCardViewModel[], claudeSnapshotPath: unknown) => void;
+  readonly post: (cards: GaugeCardViewModel[]) => void;
   readonly diagnostics: { record(entry: DiagnosticsEntryInput): void };
   readonly now: () => Date;
-  readonly previous?: () => PostedCockpitCards | undefined;
 }
 
 export interface InterimCardHandlers {
@@ -111,14 +85,9 @@ export interface InterimCardHandlers {
 
 export function createInterimCardHandlers(options: InterimCardHandlerOptions): InterimCardHandlers {
   const postInterim = (setupFailed: boolean): void => {
-    const settings = options.readSettings();
-    const cards = buildInterimCards({
-      settings,
-      setupFailed,
-      now: options.now,
-      previous: options.previous?.(),
-    });
-    options.post(cards, settings['tokenGauge.claude.statuslineSnapshotPath']);
+    options.post(
+      buildInterimCards({ settings: options.readSettings(), setupFailed, now: options.now }),
+    );
   };
   return {
     onInvalidated: () => postInterim(false),

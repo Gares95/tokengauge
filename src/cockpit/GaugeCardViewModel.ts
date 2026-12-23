@@ -570,25 +570,6 @@ function viewModelFromState(
   };
 }
 
-// Keeps a card's last values on screen while its loop is being replaced, marked
-// as last-known rather than current.
-export function markCardsTemporarilyUnavailable(
-  cards: readonly GaugeCardViewModel[],
-): GaugeCardViewModel[] {
-  const mark = (gauge: GaugeViewModel): GaugeViewModel =>
-    gauge.usedPct === undefined
-      ? gauge
-      : { ...gauge, state: 'degraded', reason: 'native_temporarily_unavailable' };
-  return cards.map((card) => ({
-    ...card,
-    session: mark(card.session),
-    weekly: mark(card.weekly),
-    context: mark(card.context),
-    freshness: 'degraded',
-    reason: 'native_temporarily_unavailable',
-  }));
-}
-
 export function cardsCarryCodexValue(cards: readonly GaugeCardViewModel[]): boolean {
   return cards.some(
     (card) =>
