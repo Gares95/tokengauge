@@ -1,24 +1,19 @@
 // The cards shown while the cockpit loop is replaced or after its setup failed,
-// one test per row of the interim-card table. They are built the way
-// extension.ts builds them: blocker candidates for the cards visible under the
-// current settings through buildGaugeCardViewModels, plus Claude's last value
-// re-marked by markCardsTemporarilyUnavailable when Claude is still visible and
-// read from the same snapshot setting.
+// one test per row of the interim-card table, built by the production
+// buildInterimCards from the settings each row names.
 
 import * as assert from 'node:assert/strict';
+import { buildInterimCards } from '../../../src/cockpit/cockpitInterimCards';
 import {
   buildGaugeCardViewModels,
+  cardsCarryCodexValue,
   type GaugeCardViewModel,
   type GaugeViewModel,
-  markCardsTemporarilyUnavailable,
 } from '../../../src/cockpit/GaugeCardViewModel';
 import {
-  codexProbeVisibleForCockpit,
   type ProviderCardVisibility,
   visibleAgentsForCardVisibility,
 } from '../../../src/cockpit/providerCardVisibility';
-import type { CockpitFieldReason } from '../../../src/core/cockpit/CockpitState';
-import type { SourceCandidate } from '../../../src/core/cockpit/SourcePriorityResolver';
 import {
   formatCockpitStatusBarText,
   NEUTRAL_STATUS_BAR_TEXT,
@@ -43,63 +38,18 @@ interface Interim {
   };
 }
 
-function blocker(agent: 'claude-code' | 'codex', reason: CockpitFieldReason): SourceCandidate {
-  return {
-    sourceTier: 'unknown',
-    producedAtMs: 0,
-    scope: { provider: agent === 'codex' ? 'openai' : 'anthropic', agent },
-    unavailableReason: reason,
-  };
-}
-
-function hasValue(card: GaugeCardViewModel): boolean {
-  return [card.session, card.weekly, card.context].some((gauge) => gauge.usedPct !== undefined);
-}
-
-function interimCards(input: Interim): GaugeCardViewModel[] {
-  const { visibility } = input;
-  const probeEnabled = codexProbeVisibleForCockpit(input.probeSetting, visibility);
-  const blockers: SourceCandidate[] = [];
-  if (visibility.codex) {
-    blockers.push(
-      blocker(
-        'codex',
-        !probeEnabled
-          ? 'codex_probe_disabled'
-          : input.setupFailed
-            ? 'codex_native_status_unavailable'
-            : 'codex_probe_pending',
-      ),
-    );
-  }
-  if (visibility.claude) {
-    const path = input.claudeSnapshotPath;
-    blockers.push(
-      blocker(
-        'claude-code',
-        typeof path === 'string' && path.length > 0
-          ? 'no_candidate'
-          : 'statusline_snapshot_not_configured',
-      ),
-    );
-  }
-  const cards = buildGaugeCardViewModels({
-    candidates: blockers,
-    configuredAgents: visibleAgentsForCardVisibility(visibility),
+function interim(input: Interim): GaugeCardViewModel[] {
+  return buildInterimCards({
+    settings: {
+      'tokenGauge.display.cards.claude.visible': input.visibility.claude,
+      'tokenGauge.display.cards.codex.visible': input.visibility.codex,
+      'tokenGauge.providers.codex.nativeStatusProbe': input.probeSetting,
+      'tokenGauge.claude.statuslineSnapshotPath': input.claudeSnapshotPath,
+    },
+    setupFailed: input.setupFailed,
     now,
+    previous: input.previous,
   });
-  const previous = input.previous;
-  const keptClaude =
-    visibility.claude &&
-    previous !== undefined &&
-    previous.claudeSnapshotPath === input.claudeSnapshotPath
-      ? previous.cards.find((card) => card.agent === 'claude-code' && hasValue(card))
-      : undefined;
-  return keptClaude === undefined
-    ? cards
-    : cards.map((card) =>
-        card.agent === 'claude-code' ? markCardsTemporarilyUnavailable([keptClaude])[0] : card,
-      );
 }
 
 // What a working loop posted before the change: both cards with values.
@@ -152,7 +102,7 @@ const FAILED_AND_REBUILDING = [false, true] as const;
 suite('Interim cards after invalidation and after a failed setup', () => {
   test('IC-1 Codex consent off: codex_probe_disabled and `Codex off`, rebuilding and failed', () => {
     for (const setupFailed of FAILED_AND_REBUILDING) {
-      const cards = interimCards({
+      const cards = interim({
         visibility: BOTH,
         probeSetting: false,
         setupFailed,
@@ -162,11 +112,12 @@ suite('Interim cards after invalidation and after a failed setup', () => {
       assert.equal(codex.reason, 'codex_probe_disabled', `setupFailed=${setupFailed}`);
       assert.equal(codex.freshness, 'unavailable');
       assert.match(formatCockpitStatusBarText(cards), / · Codex off$/);
+      assert.equal(cardsCarryCodexValue(cards), false);
     }
   });
 
   test('IC-2 Codex consent on: codex_probe_pending while rebuilding, codex_native_status_unavailable after a failed setup', () => {
-    const rebuilding = interimCards({
+    const rebuilding = interim({
       visibility: BOTH,
       probeSetting: true,
       setupFailed: false,
@@ -175,7 +126,7 @@ suite('Interim cards after invalidation and after a failed setup', () => {
     assert.equal(card(rebuilding, 'codex').reason, 'codex_probe_pending');
     assert.match(formatCockpitStatusBarText(rebuilding), / · Codex pending$/);
 
-    const failed = interimCards({
+    const failed = interim({
       visibility: BOTH,
       probeSetting: true,
       setupFailed: true,
@@ -183,6 +134,8 @@ suite('Interim cards after invalidation and after a failed setup', () => {
     });
     assert.equal(card(failed, 'codex').reason, 'codex_native_status_unavailable');
     assert.match(formatCockpitStatusBarText(failed), / · Codex n\/a$/);
+    assert.equal(cardsCarryCodexValue(rebuilding), false);
+    assert.equal(cardsCarryCodexValue(failed), false);
   });
 
   test('IC-3 Codex hidden: no Codex card, also when the previous list had one', () => {
@@ -190,7 +143,7 @@ suite('Interim cards after invalidation and after a failed setup', () => {
     assert.ok(previous.cards.some((c) => c.agent === 'codex'));
     for (const probeSetting of [false, true]) {
       for (const setupFailed of FAILED_AND_REBUILDING) {
-        const cards = interimCards({
+        const cards = interim({
           visibility: CLAUDE_ONLY,
           probeSetting,
           setupFailed,
@@ -209,7 +162,7 @@ suite('Interim cards after invalidation and after a failed setup', () => {
   test('IC-4 Claude visible, same snapshot setting, previous value: kept and marked last-known', () => {
     const previous = { cards: postedWithValues(), claudeSnapshotPath: SNAPSHOT_SETTING };
     for (const setupFailed of FAILED_AND_REBUILDING) {
-      const cards = interimCards({
+      const cards = interim({
         visibility: CLAUDE_ONLY,
         probeSetting: false,
         setupFailed,
@@ -229,7 +182,7 @@ suite('Interim cards after invalidation and after a failed setup', () => {
       assert.equal(claude.reason, 'native_temporarily_unavailable');
       assert.equal(formatCockpitStatusBarText(cards), 'TG: Claude 42% 5h (last known)');
 
-      const withCodex = interimCards({
+      const withCodex = interim({
         visibility: BOTH,
         probeSetting: true,
         setupFailed,
@@ -244,7 +197,7 @@ suite('Interim cards after invalidation and after a failed setup', () => {
     const previous = { cards: postedWithValues(), claudeSnapshotPath: SNAPSHOT_SETTING };
     for (const setupFailed of FAILED_AND_REBUILDING) {
       for (const claudeSnapshotPath of [undefined, '']) {
-        const cards = interimCards({
+        const cards = interim({
           visibility: BOTH,
           probeSetting: false,
           setupFailed,
@@ -255,7 +208,7 @@ suite('Interim cards after invalidation and after a failed setup', () => {
         assert.equal(claude.reason, 'statusline_snapshot_not_configured');
         assertNoValue(claude);
       }
-      const changedPath = interimCards({
+      const changedPath = interim({
         visibility: BOTH,
         probeSetting: false,
         setupFailed,
@@ -264,7 +217,7 @@ suite('Interim cards after invalidation and after a failed setup', () => {
       });
       assert.equal(card(changedPath, 'claude-code').reason, 'no_candidate');
       assertNoValue(card(changedPath, 'claude-code'));
-      const noPrevious = interimCards({
+      const noPrevious = interim({
         visibility: BOTH,
         probeSetting: false,
         setupFailed,
@@ -286,17 +239,17 @@ suite('Interim cards after invalidation and after a failed setup', () => {
         for (const setupFailed of FAILED_AND_REBUILDING) {
           for (const claudeSnapshotPath of [undefined, SNAPSHOT_SETTING]) {
             const base = { probeSetting, setupFailed, claudeSnapshotPath, previous };
-            const both = interimCards({ ...base, visibility: BOTH });
+            const both = interim({ ...base, visibility: BOTH });
             assert.deepEqual(
               both.map((c) => c.agent),
               ['claude-code', 'codex'],
             );
-            const claude = interimCards({ ...base, visibility: CLAUDE_ONLY });
+            const claude = interim({ ...base, visibility: CLAUDE_ONLY });
             assert.deepEqual(
               claude.map((c) => c.agent),
               ['claude-code'],
             );
-            const codex = interimCards({ ...base, visibility: CODEX_ONLY });
+            const codex = interim({ ...base, visibility: CODEX_ONLY });
             assert.deepEqual(
               codex.map((c) => c.agent),
               ['codex'],
@@ -314,7 +267,7 @@ suite('Interim cards after invalidation and after a failed setup', () => {
     const previous = { cards: postedWithValues(), claudeSnapshotPath: SNAPSHOT_SETTING };
     for (const probeSetting of [false, true]) {
       for (const setupFailed of FAILED_AND_REBUILDING) {
-        const cards = interimCards({
+        const cards = interim({
           visibility: CODEX_ONLY,
           probeSetting,
           setupFailed,
@@ -340,7 +293,7 @@ suite('Interim cards after invalidation and after a failed setup', () => {
     assert.deepEqual(loopList, []);
     for (const probeSetting of [false, true]) {
       for (const setupFailed of FAILED_AND_REBUILDING) {
-        const cards = interimCards({
+        const cards = interim({
           visibility: NONE,
           probeSetting,
           setupFailed,
@@ -364,7 +317,7 @@ suite('Interim cards after invalidation and after a failed setup', () => {
     ];
     for (const { probeSetting, setupFailed, hint } of cases) {
       for (const visibility of [BOTH, CODEX_ONLY]) {
-        const cards = interimCards({
+        const cards = interim({
           visibility,
           probeSetting,
           setupFailed,
@@ -374,6 +327,7 @@ suite('Interim cards after invalidation and after a failed setup', () => {
         const codex = card(cards, 'codex');
         assertNoValue(codex);
         assert.equal(codex.freshness, 'unavailable');
+        assert.equal(cardsCarryCodexValue(cards), false);
         const bar = formatCockpitStatusBarText(cards);
         assert.ok(!/Codex \d+%/.test(bar), `a Codex percentage in "${bar}"`);
         if (visibility === BOTH) assert.ok(bar.endsWith(` · ${hint}`), bar);

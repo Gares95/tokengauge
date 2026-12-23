@@ -17,12 +17,8 @@ import {
 } from './adapters/codex/CodexProbeAttemptRecorder';
 import { createCockpitLoopLifecycle } from './cockpit/CockpitLoopLifecycle';
 import type { CockpitRuntime } from './cockpit/CockpitRuntime';
-import {
-  buildGaugeCardViewModels,
-  cardsCarryCodexValue,
-  type GaugeCardViewModel,
-  markCardsTemporarilyUnavailable,
-} from './cockpit/GaugeCardViewModel';
+import { createInterimCardHandlers } from './cockpit/cockpitInterimCards';
+import { cardsCarryCodexValue, type GaugeCardViewModel } from './cockpit/GaugeCardViewModel';
 import {
   GaugeCockpitViewProvider as GaugeCockpitViewProviderClass,
   type GaugeCockpitViewProviderTestState,
@@ -36,7 +32,6 @@ import {
 import { notifyCommandResult } from './commands/nativeUiSeams';
 import { ConfigService } from './config/ConfigService';
 import type { EffectiveConfig } from './config/keys';
-import type { SourceCandidate } from './core/cockpit/SourcePriorityResolver';
 import type { DiagnosticsEntry } from './core/diagnostics/DiagnosticsService';
 import { DiagnosticsService } from './core/diagnostics/DiagnosticsService';
 import { classifyActivationFailure } from './core/diagnostics/errors';
@@ -172,75 +167,6 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
     lastStatusBarText = bar.text;
   }
 
-  // Shown while the loop is being replaced or after its setup failed, so the
-  // obsolete cards never look current. Built from the current settings only: a
-  // hidden card stays hidden, no Codex value is carried over, and Claude's last
-  // value is kept, marked last-known, only while Claude is visible and read
-  // from the same snapshot setting. An empty list is posted only when both
-  // cards are hidden; with a card visible it would show the first-run screen.
-  function postInterimCards(setupFailed: boolean): void {
-    const snapshot = cfg.snapshot();
-    const cardVisibility = resolveProviderCardVisibility({
-      claude: snapshot['tokenGauge.display.cards.claude.visible'],
-      codex: snapshot['tokenGauge.display.cards.codex.visible'],
-    });
-    const probeEnabled = codexProbeVisibleForCockpit(
-      snapshot['tokenGauge.providers.codex.nativeStatusProbe'] === true,
-      cardVisibility,
-    );
-    const claudeSnapshotPath = snapshot['tokenGauge.claude.statuslineSnapshotPath'];
-    const blockers: SourceCandidate[] = [];
-    if (cardVisibility.codex) {
-      blockers.push({
-        sourceTier: 'unknown',
-        producedAtMs: 0,
-        scope: { provider: 'openai', agent: 'codex' },
-        unavailableReason: !probeEnabled
-          ? 'codex_probe_disabled'
-          : setupFailed
-            ? 'codex_native_status_unavailable'
-            : 'codex_probe_pending',
-      });
-    }
-    if (cardVisibility.claude) {
-      blockers.push({
-        sourceTier: 'unknown',
-        producedAtMs: 0,
-        scope: { provider: 'anthropic', agent: 'claude-code' },
-        unavailableReason:
-          typeof claudeSnapshotPath === 'string' && claudeSnapshotPath.length > 0
-            ? 'no_candidate'
-            : 'statusline_snapshot_not_configured',
-      });
-    }
-    const cards = buildGaugeCardViewModels({
-      candidates: blockers,
-      configuredAgents: visibleAgentsForCardVisibility(cardVisibility),
-      now: () => new Date(),
-    });
-    const previous = lastPostedCards;
-    const keptClaude =
-      cardVisibility.claude &&
-      previous !== undefined &&
-      previous.claudeSnapshotPath === claudeSnapshotPath
-        ? previous.cards.find(
-            (card) =>
-              card.agent === 'claude-code' &&
-              [card.session, card.weekly, card.context].some(
-                (gauge) => gauge.usedPct !== undefined,
-              ),
-          )
-        : undefined;
-    postCockpitCards(
-      keptClaude === undefined
-        ? cards
-        : cards.map((card) =>
-            card.agent === 'claude-code' ? markCardsTemporarilyUnavailable([keptClaude])[0] : card,
-          ),
-      claudeSnapshotPath,
-    );
-  }
-
   // All the asynchronous setup, with the settings read once it is done; the
   // returned factory builds (and thereby starts) the loop synchronously.
   async function prepareCockpitRuntime(): Promise<(() => CockpitRuntime) | undefined> {
@@ -374,18 +300,13 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
   // next caller with the then-current settings.
   const cockpitLifecycle = createCockpitLoopLifecycle<CockpitRuntime>({
     prepare: prepareCockpitRuntime,
-    onInvalidated: () => {
-      postInterimCards(false);
-    },
-    onSetupFailed: (error) => {
-      diagnostics.record({
-        ruleId: 'cockpit-rebuild-failed',
-        status: 'error',
-        severity: 'error',
-        details: { phase: 'settings-rebuild', code: classifyActivationFailure(error) },
-      });
-      postInterimCards(true);
-    },
+    ...createInterimCardHandlers({
+      readSettings: () => cfg.snapshot(),
+      post: postCockpitCards,
+      diagnostics,
+      now: () => new Date(),
+      previous: () => lastPostedCards,
+    }),
   });
 
   // The scope that supplies the EFFECTIVE Codex probe value, shared

@@ -2,8 +2,8 @@
 // lifecycle, the real cockpit runtime and the production probe run against
 // guarded Node fake app-servers. `prepare` is built the way extension.ts builds
 // it: asynchronous work first, then the settings read, then a synchronous
-// factory; interim cards are composed from the production builders as
-// extension.ts composes them.
+// factory; interim cards come from the production interim-card handlers that
+// extension.ts wires in.
 //
 // A child whose termination was requested may still be running when its
 // replacement starts; that process-lifetime overlap is allowed. Two attempts
@@ -24,9 +24,12 @@ import {
 } from '../../../src/cockpit/CockpitLoopLifecycle';
 import { type CockpitRuntime, createCockpitRuntime } from '../../../src/cockpit/CockpitRuntime';
 import {
-  buildGaugeCardViewModels,
+  createInterimCardHandlers,
+  type InterimCardSettings,
+} from '../../../src/cockpit/cockpitInterimCards';
+import {
+  cardsCarryCodexValue,
   type GaugeCardViewModel,
-  markCardsTemporarilyUnavailable,
 } from '../../../src/cockpit/GaugeCardViewModel';
 import {
   codexProbeVisibleForCockpit,
@@ -187,10 +190,6 @@ function blocker(agent: 'claude-code' | 'codex', reason: CockpitFieldReason): So
   };
 }
 
-function hasValue(card: GaugeCardViewModel): boolean {
-  return [card.session, card.weekly, card.context].some((gauge) => gauge.usedPct !== undefined);
-}
-
 function makeHarness(
   fake: GuardedSpawn,
   options: { readonly recorder?: RecordingAttemptRecorder; readonly manual?: boolean } = {},
@@ -205,50 +204,22 @@ function makeHarness(
   let spawnAttempts = 0;
   let lastPosted: { cards: GaugeCardViewModel[]; claudeSnapshotPath: unknown } | undefined;
 
-  const postInterim = (h: Harness, setupFailed: boolean): void => {
-    const s = h.settings;
-    const visibility = { claude: s.claudeVisible, codex: s.codexVisible };
-    const probeEnabled = codexProbeVisibleForCockpit(s.probe, visibility);
-    const blockers: SourceCandidate[] = [];
-    if (visibility.codex) {
-      blockers.push(
-        blocker(
-          'codex',
-          !probeEnabled
-            ? 'codex_probe_disabled'
-            : setupFailed
-              ? 'codex_native_status_unavailable'
-              : 'codex_probe_pending',
-        ),
-      );
-    }
-    if (visibility.claude) {
-      const configured = typeof s.claudeSnapshotPath === 'string' && s.claudeSnapshotPath !== '';
-      blockers.push(
-        blocker('claude-code', configured ? 'no_candidate' : 'statusline_snapshot_not_configured'),
-      );
-    }
-    const cards = buildGaugeCardViewModels({
-      candidates: blockers,
-      configuredAgents: visibleAgentsForCardVisibility(visibility),
-      now,
-    });
-    const previous = lastPosted;
-    const kept =
-      visibility.claude &&
-      previous !== undefined &&
-      previous.claudeSnapshotPath === s.claudeSnapshotPath
-        ? previous.cards.find((card) => card.agent === 'claude-code' && hasValue(card))
-        : undefined;
-    const interim =
-      kept === undefined
-        ? cards
-        : cards.map((card) =>
-            card.agent === 'claude-code' ? markCardsTemporarilyUnavailable([kept])[0] : card,
-          );
-    lastPosted = { cards: interim, claudeSnapshotPath: s.claudeSnapshotPath };
-    posts.push({ by: setupFailed ? 'failed' : 'interim', cards: interim });
-  };
+  let interimBy: 'interim' | 'failed' = 'interim';
+  const interimCards = createInterimCardHandlers({
+    readSettings: () => ({
+      'tokenGauge.display.cards.claude.visible': h.settings.claudeVisible,
+      'tokenGauge.display.cards.codex.visible': h.settings.codexVisible,
+      'tokenGauge.providers.codex.nativeStatusProbe': h.settings.probe,
+      'tokenGauge.claude.statuslineSnapshotPath': h.settings.claudeSnapshotPath,
+    }),
+    post: (cards, claudeSnapshotPath) => {
+      lastPosted = { cards, claudeSnapshotPath };
+      posts.push({ by: interimBy, cards });
+    },
+    diagnostics: { record: () => {} },
+    now,
+    previous: () => lastPosted,
+  });
 
   const h: Harness = {
     settings: PROBE_ON,
@@ -310,10 +281,14 @@ function makeHarness(
           return runtime;
         };
       },
-      onInvalidated: () => postInterim(h, false),
+      onInvalidated: () => {
+        interimBy = 'interim';
+        interimCards.onInvalidated();
+      },
       onSetupFailed: (error) => {
         failures.push(error);
-        postInterim(h, true);
+        interimBy = 'failed';
+        interimCards.onSetupFailed(error);
       },
     }),
   };
@@ -768,5 +743,97 @@ suite('Cockpit loop lifecycle through the runtime and guarded fake app-servers',
     assert.equal(newer2.loop.diagnosticsSnapshot().probeEnabled, true);
     assert.equal(newer2.codexRetention.diagnosticsSnapshot().probeEnabled, true);
     assert.deepEqual(fake.starts, [APP_SERVER_START]);
+  });
+});
+
+suite('Cockpit loop lifecycle: a failed setup through the production interim-card handlers', () => {
+  const HIDDEN_CODEX: InterimCardSettings = {
+    'tokenGauge.display.cards.claude.visible': true,
+    'tokenGauge.display.cards.codex.visible': false,
+    'tokenGauge.providers.codex.nativeStatusProbe': true,
+    'tokenGauge.claude.statuslineSnapshotPath': SNAPSHOT_SETTING,
+  };
+  const BOTH_VISIBLE: InterimCardSettings = {
+    ...HIDDEN_CODEX,
+    'tokenGauge.display.cards.codex.visible': true,
+  };
+  const REBUILD_FAILED = {
+    ruleId: 'cockpit-rebuild-failed',
+    status: 'error',
+    severity: 'error',
+    details: { phase: 'settings-rebuild', code: 'unknown-with-error-name' },
+  };
+
+  function failingLifecycle(prepare: () => Promise<(() => CockpitRuntime) | undefined>) {
+    const state = { settings: HIDDEN_CODEX };
+    const posts: GaugeCardViewModel[][] = [];
+    const records: unknown[] = [];
+    const lifecycle = createCockpitLoopLifecycle<CockpitRuntime>({
+      prepare,
+      ...createInterimCardHandlers({
+        readSettings: () => state.settings,
+        post: (cards) => {
+          posts.push(cards);
+        },
+        diagnostics: { record: (entry) => records.push(entry) },
+        now,
+      }),
+    });
+    return { state, posts, records, lifecycle };
+  }
+
+  test('S1 a failed setup posts the failure interim for the current settings, records one entry, leaves no runtime, and the next ensure prepares again', async () => {
+    const read: InterimCardSettings[] = [];
+    const s = failingLifecycle(async () => {
+      read.push(s.state.settings);
+      throw new Error('setup failed');
+    });
+
+    await assert.rejects(s.lifecycle.ensure(), /setup failed/);
+    assert.equal(s.lifecycle.current(), undefined);
+    assert.deepEqual(s.records, [REBUILD_FAILED]);
+    assert.equal(s.posts.length, 1);
+    const [first] = s.posts;
+    assert.deepEqual(
+      first.map((card) => [card.agent, card.reason]),
+      [['claude-code', 'no_candidate']],
+    );
+    assert.equal(cardsCarryCodexValue(first), false);
+
+    s.state.settings = BOTH_VISIBLE;
+    await assert.rejects(s.lifecycle.ensure(), /setup failed/);
+    assert.deepEqual(read, [HIDDEN_CODEX, BOTH_VISIBLE], 'prepared from the then-current settings');
+    assert.equal(s.lifecycle.current(), undefined);
+    assert.deepEqual(s.records, [REBUILD_FAILED, REBUILD_FAILED]);
+    const second = s.posts.at(-1) ?? [];
+    assert.deepEqual(
+      second.map((card) => [card.agent, card.reason]),
+      [
+        ['claude-code', 'no_candidate'],
+        ['codex', 'codex_native_status_unavailable'],
+      ],
+    );
+    assert.equal(cardsCarryCodexValue(second), false);
+  });
+
+  test('S2 a failure of an obsolete setup posts nothing and records nothing', async () => {
+    const first = gate();
+    let prepares = 0;
+    const s = failingLifecycle(async () => {
+      prepares += 1;
+      if (prepares === 1) await first.promise;
+      return undefined;
+    });
+    const ensuring = s.lifecycle.ensure();
+    await nextTurn();
+    s.lifecycle.settingsChanged();
+    const postsAfterChange = s.posts.length;
+    assert.equal(postsAfterChange, 1, 'the change posts the rebuilding interim');
+    first.fail();
+    assert.equal(await ensuring, undefined);
+    await nextTurn();
+    assert.ok(prepares >= 2, 'the change started a newer setup');
+    assert.equal(s.posts.length, postsAfterChange, 'the obsolete failure posted');
+    assert.deepEqual(s.records, [], 'the obsolete failure was recorded');
   });
 });
