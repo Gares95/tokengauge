@@ -1138,6 +1138,7 @@ suite('Cockpit runtime — Codex probe attempt diagnostics', () => {
   function startGuard(
     behaviour: FakeAppServerBehaviour,
     killFault?: GuardedSpawnOptions['killFault'],
+    childKillFault?: GuardedSpawnOptions['childKillFault'],
   ): GuardedSpawn {
     const guardRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-codex-attempt-'));
     const fake = createGuardedSpawn({
@@ -1145,6 +1146,7 @@ suite('Cockpit runtime — Codex probe attempt diagnostics', () => {
       plan: { codex: { kind: 'app-server', behaviour } },
       allowedEnvKeys: ['PATH', 'HOME', 'SHELL'],
       ...(killFault !== undefined ? { killFault } : {}),
+      ...(childKillFault !== undefined ? { childKillFault } : {}),
     });
     processGuards.push({ fake, root: guardRoot });
     return fake;
@@ -1329,12 +1331,21 @@ suite('Cockpit runtime — Codex probe attempt diagnostics', () => {
   test('D-3 a late unconfirmed cleanup of a superseded attempt goes only to the sink', async function () {
     this.timeout(PROCESS_TEST_TIMEOUT_MS);
     // Refuses every group signal, so on POSIX the runner cannot confirm the
-    // group gone; Windows has no group and confirms from the child's close.
-    const refusing = startGuard('hang-ratelimits', (target) => (target < 0 ? 'EPERM' : undefined));
+    // group gone; Windows has no group, so there the child's own termination is
+    // refused and the child stays alive.
+    const refusing = startGuard(
+      'hang-ratelimits',
+      (target) => (target < 0 ? 'EPERM' : undefined),
+      OWNS_PROCESS_GROUPS ? undefined : () => true,
+    );
     const replying = startGuard('reply');
     const sink: SinkEntry[] = [];
     const diagnostics = { record: (entry: SinkEntry) => sink.push(entry) };
-    const recorder = recordAttemptCalls(createCodexProbeAttemptRecorder(atNow));
+    const evidenceAtReport: boolean[] = [];
+    const recorder = recordAttemptCalls(createCodexProbeAttemptRecorder(atNow), (call) => {
+      if (call.attempt !== 1 || call.method !== 'cleanup') return;
+      evidenceAtReport.push(cleanupEvidenceSeen(refusing, refusing.children[0]));
+    });
     const first = codexPipeline(
       [],
       NOW_MS,
@@ -1354,8 +1365,8 @@ suite('Cockpit runtime — Codex probe attempt diagnostics', () => {
 
     const ended = await waitFor(() => recorder.cleanupReports(1).length === 2);
     assert.ok(ended, 'the first attempt never reported the end of its cleanup');
-    const lateValue = OWNS_PROCESS_GROUPS ? 'unconfirmed' : 'confirmed';
-    assert.deepEqual(recorder.cleanupReports(1), ['pending', lateValue]);
+    assert.deepEqual(recorder.cleanupReports(1), ['pending', 'unconfirmed']);
+    assert.deepEqual(evidenceAtReport, [false, false], 'cleanup evidence before a report');
     const reports = recorder.calls.filter(
       (call) => call.attempt === 1 && call.method === 'cleanup',
     );
@@ -1375,7 +1386,11 @@ suite('Cockpit runtime — Codex probe attempt diagnostics', () => {
       severity: 'warning',
       details: { source: 'codex-app-server' },
     };
-    assert.deepEqual(sink, OWNS_PROCESS_GROUPS ? [unconfirmed] : []);
+    assert.deepEqual(sink, [unconfirmed]);
+    if (!OWNS_PROCESS_GROUPS) {
+      assert.equal(refusing.children[0].isClosed(), false, 'the refused child was ended');
+      refusing.killRemaining();
+    }
   });
 
   test('D-4 ten probes with the recorder leave no abort listener on the loop signal', async function () {

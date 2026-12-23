@@ -200,6 +200,9 @@ export interface GuardedSpawnOptions {
   // Test-only: answer the runner's null-signal check of that target as present
   // without calling process.kill, as a reused group number would.
   readonly nullSignalPresent?: (target: number) => boolean;
+  // Test-only: when true, a started child's kill method delivers nothing and
+  // returns false, as a refused termination does. Teardown still ends it.
+  readonly childKillFault?: (pid: number, signal: NodeJS.Signals | number | undefined) => boolean;
 }
 
 // An absolute path no plan can name: the self-tests use it to prove that an
@@ -576,6 +579,7 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
   const violations: string[] = [];
   const children: GuardedChild[] = [];
   const signals: GuardedSignal[] = [];
+  const unwrappedKill = new Map<childProcess.ChildProcess, (signal: NodeJS.Signals) => boolean>();
   const passThrough = acceptedPassThrough(plan.passThrough ?? [], root, currentTest, violations);
   if (plan.codex !== undefined && plan.codexStarts !== undefined) {
     throw new Error('guarded spawn: plan both codex and codexStarts');
@@ -677,8 +681,14 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
     }
     const terminationRequests: TerminationRequest[] = [];
     const signalChild = child.kill.bind(child);
+    unwrappedKill.set(child, signalChild);
     child.kill = (signal?: NodeJS.Signals | number): boolean => {
       const logBytes = logSize(logPath);
+      if (options.childKillFault?.(pid ?? 0, signal) === true) {
+        terminationRequests.push({ succeeded: false, logBytes });
+        signals.push({ target: pid ?? 0, signal, via: 'child', outcome: 'refused' });
+        return false;
+      }
       let succeeded = false;
       let outcome = 'not delivered';
       try {
@@ -920,7 +930,7 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
             // the group is already gone
           }
         }
-        entry.child.kill('SIGKILL');
+        (unwrappedKill.get(entry.child) ?? entry.child.kill.bind(entry.child))('SIGKILL');
       }
     },
     async stopNativeChildren(boundMs = 2_000): Promise<void> {

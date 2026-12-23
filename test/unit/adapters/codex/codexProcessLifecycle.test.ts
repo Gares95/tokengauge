@@ -481,6 +481,22 @@ suite('Codex process lifecycle — guarded Node fakes', () => {
     assert.deepEqual(cleanup.reports, ['pending', 'confirmed']);
     assert.deepEqual(cleanup.evidence, [false, true], 'confirmed only after the evidence was seen');
     assert.equal(terminationSignals(fake).length, 1);
+    // TokenGauge signals only what it started: the launcher's group on POSIX,
+    // the launcher alone on Windows, where the native child ends because the
+    // Node fixture launcher's job object closes, not because of TokenGauge.
+    const launcherPid = own.pid;
+    assert.ok(launcherPid !== undefined);
+    assert.deepEqual(
+      terminationSignals(fake).map((call) => [call.via, call.target]),
+      [OWNS_PROCESS_GROUPS ? ['deps', -launcherPid] : ['child', launcherPid]],
+    );
+    if (!OWNS_PROCESS_GROUPS) {
+      assert.deepEqual(
+        fake.signals.filter((call) => call.via === 'deps'),
+        [],
+        'a pid or group signal on Windows',
+      );
+    }
     assertSpared(fake, unrelated);
     await endUnrelated(unrelated);
   });

@@ -134,6 +134,35 @@ suite('Fake Codex spawn: fail-closed harness', () => {
     fake.assertClean();
   });
 
+  test('A refused child termination delivers nothing and is recorded, and teardown still ends the child', async () => {
+    guard = createGuardedSpawn({
+      root,
+      plan: { codex: { kind: 'app-server', behaviour: 'stdin-deaf' } },
+      allowedEnvKeys: ALLOWED_ENV_KEYS,
+      childKillFault: () => true,
+    });
+    const fake = guard;
+    const child = fake.spawn('codex', ['app-server'], appServerOptions());
+    const [started] = fake.children;
+    assert.ok(started.pid !== undefined);
+
+    assert.equal(child.kill('SIGKILL'), false);
+    assert.equal(child.killed, false, 'the refused termination was delivered');
+    assert.deepEqual(fake.signals, [
+      { target: started.pid, signal: 'SIGKILL', via: 'child', outcome: 'refused' },
+    ]);
+    assert.deepEqual(
+      started.terminationRequests.map((request) => request.succeeded),
+      [false],
+    );
+    assert.equal(started.isClosed(), false);
+
+    fake.killRemaining();
+    await started.closed;
+    assert.equal(child.killed, true, 'teardown did not end the refused child');
+    assert.equal(fake.signals.length, 1, 'teardown went through the refusing wrapper');
+  });
+
   test('Runner options outside the expected shape are refused before anything starts', () => {
     const shell = fakeShellPath(root);
     const fake = makeGuard({
