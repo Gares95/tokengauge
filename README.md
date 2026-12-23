@@ -294,14 +294,31 @@ read only when the Claude card is visible, as described under [Sources](#sources
    enabled and the Codex card is visible, TokenGauge performs a fresh check when
    it activates. Turning the probe off clears displayed Codex status and stops
    future probes without changing your setting for you. A probe already in
-   progress is cancelled, and TokenGauge ends the process it started for it: on
-   Linux and macOS it starts the probe in its own process group and ends that
-   group; on Windows it ends the process it started directly. Cockpit
-   Diagnostics and the Source Doctor report that cleanup as confirmed only when
-   TokenGauge sees the processes gone, and report a cleanup it cannot confirm as
-   unconfirmed. Cancellation cannot stop a helper that detaches into its own
-   session, no cleanup runs if the editor's extension host crashes, and a
-   request already sent to the provider may still complete there.
+   progress is cancelled, and TokenGauge asks the process it started for that
+   probe to end: on Linux and macOS that process leads its own process group,
+   and TokenGauge sends the whole group a termination signal while that process
+   is still running; on Windows TokenGauge asks only that process to end, not
+   processes it started. A termination request does not by itself guarantee that
+   every process has ended. If the process TokenGauge started exits on its own
+   first, TokenGauge sends no further termination signal, so a process it left
+   behind (for example a native process started by a launcher that has already
+   exited) may keep running; on Linux and macOS the cleanup is then reported as
+   unconfirmed if that process is still in the group about 2 seconds later.
+   Cockpit Diagnostics and the Source Doctor report the latest probe's cleanup
+   as pending while they wait, as confirmed only after seeing that process exit
+   (on Linux and macOS, also that its process group is empty), and as
+   unconfirmed when they cannot see this within about 2 seconds; an earlier
+   probe's unconfirmed cleanup is counted under Recorded diagnostics in Cockpit
+   Diagnostics. Confirmed does not cover a helper that left the process group, a
+   process that a launcher started on Windows, or the login shell TokenGauge may
+   run briefly to find the Codex CLI: cancelling asks that shell to end, but not
+   anything its startup files started, and its cleanup is not reported. Closing
+   the connection to a process that keeps running does not necessarily end it.
+   Cancellation cannot stop a helper that detaches into its own session, no
+   cleanup runs if the editor's extension host crashes, and a request already
+   sent to the provider may still complete there.
+   Closing the cockpit view does not cancel a probe; turning the probe off,
+   hiding the Codex card or changing another cockpit setting does.
 
 TokenGauge shows honest unavailable, stale, disabled, and degraded states while
 native status is missing or waiting for fresh data. It does not parse logs,
@@ -752,7 +769,10 @@ no file watcher: directory mode is poll-only, and changes appear on the
 next poll (at most about 15 seconds). The Codex probe runs at most once per 60
 seconds in the background (a manual refresh forces one when the probe is
 enabled), and if no further probe succeeds its sample stays fresh for about 2
-minutes before reading last known. A Codex value that no probe has confirmed
+minutes before reading last known. After the computer wakes from sleep, the
+first background probe may be delayed, depending on the platform, by about the
+remainder of that 60-second interval, and the Codex value can read last known
+until a probe succeeds. A Codex value that no probe has confirmed
 for about 5 minutes, or that TokenGauge keeps after a failed check, also reads
 last known, and a newer probe reporting a lower value in the same usage window
 does not refresh the freshness of a higher value TokenGauge keeps. Claude limit

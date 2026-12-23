@@ -103,6 +103,8 @@ function cleanDocs() {
       "Claude Code runs the statusLine writer when it updates its status line, which includes every assistant response, and TokenGauge measures Claude freshness from the writer timestamp, so re-reading an unchanged snapshot does not extend its freshness window. An idle Claude Code session reads stale after about 5 minutes. That is expected, not an error: send Claude Code a message, and a new valid snapshot can restore fresh status when it supports the displayed values. A snapshot whose writer timestamp is missing, is not a valid date and time with a time zone, or is more than 5 seconds ahead of VS Code's clock is still read: it shows the last-known value with unknown freshness, and in single-file mode the Source Doctor reports which. If the writer's clock runs ahead of VS Code's, an unchanged sample that first showed unknown freshness can read fresh for up to about 5 minutes once VS Code's clock reaches its timestamp. That is a limitation of judging freshness by clock time, not a sign of a new write; correcting the clock resolves it. A snapshot that is malformed as a whole, including one whose `timestamp` field is empty, longer than 64 characters or not text, is different: the strict snapshot schema rejects it, TokenGauge reads nothing from it and keeps only a value it already had as last known, and in single-file mode the Source Doctor reports the snapshot as rejected. " +
       "When TokenGauge keeps an earlier, higher Claude usage value, a newer snapshot reporting a lower value in the same usage window does not refresh that value's freshness. The card can therefore show last-known data even while Claude Code keeps writing snapshots. " +
       "In snapshot-directory mode it does not check each writer's timestamp yet, so a successful directory check does not mean every writer's timestamp is usable. " +
+      'A probe already in progress is cancelled: on Windows TokenGauge asks only that process to end. If it exits on its own first, TokenGauge sends no further termination signal. ' +
+      'Closing the cockpit view does not cancel a probe. After the computer wakes from sleep, the first background probe can wait. ' +
       'See [PRIVACY.md](PRIVACY.md) and jump to [setup](#quick-start).\n',
     '.vscodeignore':
       '**\n!dist/\n!package.json\n!README.md\n!LICENSE\n!CHANGELOG.md\n!THIRD_PARTY_NOTICES.md\n',
@@ -127,7 +129,7 @@ function cleanDocs() {
       'No public Anthropic tokenizer. The stats-cache is a cost/model cache. Missing native data ' +
       'reads unavailable.\n' +
       'Claude freshness is measured from the writer timestamp, which records when the statusLine writer wrote the snapshot rather than when the provider limits last changed; because the writer runs only when Claude Code updates its status line, an idle Claude Code session reads stale after about 5 minutes.\n',
-    'CHANGELOG.md': `# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Added **TokenGauge: Run Source Doctor**, a readonly, local-only setup-health report without reading logs, writing settings, or running a Codex probe by itself.\n\n## [0.0.4]\n\nMVP release.\n\n## ${pkgVersion}\n\nMVP release.\n`,
+    'CHANGELOG.md': `# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Added **TokenGauge: Run Source Doctor**, a readonly, local-only setup-health report without reading logs, writing settings, or running a Codex probe by itself.\n\n### Fixed\n\n- Cancelling a Codex probe asks the process TokenGauge started to end: on Linux and macOS its whole process group, on Windows only that process.\n\n## [0.0.4]\n\nMVP release.\n\n## ${pkgVersion}\n\nMVP release.\n`,
     'THIRD_PARTY_NOTICES.md': '# Third-Party Notices\n\nBundled runtime components.\n',
     LICENSE: 'Apache-2.0 stub\n',
   };
@@ -1016,6 +1018,50 @@ runFixture(
     );
   },
 );
+
+// The Codex cleanup limits: every required phrase bites in its document, and
+// each forbidden cockpit-close claim bites in README and CHANGELOG.
+for (const [file, phrase] of [
+  ['README.md', 'on Windows TokenGauge asks only that process to end'],
+  ['README.md', 'Closing the cockpit view does not cancel a probe'],
+  ['README.md', 'After the computer wakes from sleep'],
+  ['README.md', 'TokenGauge sends no further termination signal'],
+  ['CHANGELOG.md', 'on Windows only that process'],
+]) {
+  runFixture(
+    `missing-codex-cleanup-limits-${file}-${phrase.split(' ').slice(0, 3).join('-').toLowerCase()}`,
+    (docs) => {
+      assert(docs[file].includes(phrase), `the clean ${file} fixture lacks: ${phrase}`);
+      docs[file] = docs[file].replace(phrase, 'something else');
+    },
+    (result) => {
+      assert(result.status !== 0, `${file} without "${phrase}" should fail`);
+      assert(
+        result.output.includes('missing-codex-cleanup-limits'),
+        `expected missing-codex-cleanup-limits for ${file}: ${phrase}`,
+      );
+      assert(!result.output.includes('something else'), 'gate output must not echo doc content');
+    },
+  );
+}
+
+for (const file of ['README.md', 'CHANGELOG.md']) {
+  for (const claim of ['Closing the cockpit cancels', 'closing the cockpit view cancels']) {
+    runFixture(
+      `codex-cockpit-close-cancels-${file}-${claim.split(' ').length}`,
+      (docs) => {
+        docs[file] += `\n${claim} a Codex probe in progress.\n`;
+      },
+      (result) => {
+        assert(result.status !== 0, `${file} claiming "${claim}" should fail`);
+        assert(
+          result.output.includes('codex-cockpit-close-cancels'),
+          `expected codex-cockpit-close-cancels for ${file}: ${claim}`,
+        );
+      },
+    );
+  }
+}
 
 // Test 3: missing the package version in CHANGELOG.md exits nonzero.
 runFixture(
