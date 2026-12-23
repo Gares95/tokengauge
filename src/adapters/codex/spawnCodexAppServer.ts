@@ -10,8 +10,8 @@
 //   - hard timeout: a watchdog stays armed for the child's whole lifetime and
 //     kills it after WATCHDOG_TIMEOUT_MULTIPLIER × request.timeoutMs, even if
 //     the caller never calls kill().
-//   - kill on EVERY settle path — the probe calls kill() in its finally; this
-//     runner also kills on spawn error / exit so no child outlives the exchange.
+//   - kill on EVERY settle path while the child runs — the probe calls kill()
+//     in its finally; this runner also kills on spawn error.
 //   - stderr is buffered (bounded) but NEVER surfaced into a result/diagnostic —
 //     the probe's fail() funnel records rule-id-only.
 //
@@ -267,7 +267,7 @@ function spawnCodexAppServerProcess(
 
     // Every terminal path (caller kill, abort, watchdog, spawn error, child
     // exit) goes through here, and only the first one acts.
-    const kill = (): void => {
+    const release = (terminate: boolean): void => {
       if (owned === 'released') return;
       owned = 'released';
       clearTimeout(watchdog);
@@ -276,11 +276,23 @@ function spawnCodexAppServerProcess(
         observer?.cleanup('not_started');
         return;
       }
-      endOwnedProcesses();
+      if (terminate) {
+        endOwnedProcesses();
+      } else {
+        rl.close();
+        stdout?.destroy();
+        child.stderr?.destroy();
+      }
       if (stdin !== null) stdin.destroy();
       observer?.cleanup('pending');
       checkCleanup();
     };
+
+    // libuv reaps the leader before it reports the exit, so once the exit is
+    // reported its pid and group may no longer be ours: only triggers outside
+    // that reap pass (abort, caller, watchdog, spawn error) ever terminate.
+    const kill = (): void =>
+      release(!leaderExited && child.exitCode === null && child.signalCode === null);
 
     // Hard watchdog: independent of the probe's per-call timeout, guarantees the
     // child cannot outlive the bounded exchange. It stays armed until the child

@@ -40,6 +40,7 @@ const LIFECYCLE_TEST_FILES = [
   FRESHNESS_SOURCE,
 ];
 const PLATFORM_SKIP = "if (process.platform === 'win32') this.skip();";
+const ABORT_SOURCE = 'src/cockpit/NativeStatusRefreshLoop.ts';
 
 interface LifecycleTitles {
   readonly LIFECYCLE_TEST_TITLES: readonly string[];
@@ -174,6 +175,30 @@ suite('Codex lifecycle guard: source checks', () => {
       'suiteSetup(function () {',
       'the skip is decided in suiteSetup',
     );
+  });
+
+  // Terminating signals are safe only from triggers outside libuv's reap pass;
+  // the loop disposing itself is the only one that aborts a probe.
+  test('The only abort in production code is the refresh loop disposing itself', () => {
+    const repoRoot = findRepoRoot();
+    const sites = filesUnder(path.join(repoRoot, 'src')).flatMap((file) => {
+      const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+      return lines.flatMap((line, index) => {
+        if (!/\.abort\(/.test(codeOf(line))) return [];
+        return [{ file: repoRelative(repoRoot, file), lines, index }];
+      });
+    });
+    assert.deepEqual(
+      sites.map((site) => site.file),
+      [ABORT_SOURCE],
+      'abort call sites in src',
+    );
+    const [{ lines, index }] = sites;
+    const enclosing = lines
+      .slice(0, index)
+      .reverse()
+      .find((line) => /^\s*[A-Za-z]+\([^)]*\)(: [A-Za-z]+)? \{$/.test(line));
+    assert.equal(enclosing?.trim(), 'dispose(): void {', 'the abort is inside dispose()');
   });
 
   test('No integration test enables the Codex native status probe', () => {

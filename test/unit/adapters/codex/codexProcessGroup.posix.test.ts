@@ -9,9 +9,11 @@
 // signal to the group can end it.
 
 import * as assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { PassThrough } from 'node:stream';
 import type { CodexProbeRunRequest } from '../../../../src/adapters/codex/CodexAppServerProbe';
 import type { CodexChildCleanup } from '../../../../src/adapters/codex/spawnCodexAppServer';
 import {
@@ -28,6 +30,7 @@ export const PROCESS_GROUP_TEST_TITLES: readonly string[] = [
   'A refused group signal falls back to the leader and ends unconfirmed at the bound',
   'An EPERM group probe while only zombies remain keeps polling until ESRCH confirms',
   'A pid that is not a real process id is never signalled',
+  'A leader that exits on its own is never signalled to end, even while its group number still answers',
 ];
 
 const ALLOWED_ENV_KEYS = ['PATH', 'HOME', 'SHELL'];
@@ -42,7 +45,7 @@ let guards: GuardedSpawn[] = [];
 
 function makeGuard(
   dir: string,
-  extra: Pick<GuardedSpawnOptions, 'plan' | 'killFault' | 'forcedPid'>,
+  extra: Pick<GuardedSpawnOptions, 'plan' | 'killFault' | 'forcedPid' | 'nullSignalPresent'>,
 ): GuardedSpawn {
   const guard = createGuardedSpawn({ root: dir, allowedEnvKeys: ALLOWED_ENV_KEYS, ...extra });
   guards.push(guard);
@@ -98,6 +101,77 @@ function groupProbes(guard: GuardedSpawn, pid: number): string[] {
     .map((call) => call.outcome);
 }
 
+interface ScriptedChild extends EventEmitter {
+  readonly pid: number;
+  readonly stdin: PassThrough;
+  readonly stdout: PassThrough;
+  readonly stderr: PassThrough;
+  exitCode: number | null;
+  signalCode: NodeJS.Signals | null;
+  kill(signal?: NodeJS.Signals | number): boolean;
+}
+
+interface Scripted {
+  readonly spawn: GuardedSpawn['spawn'];
+  readonly kill: GuardedSpawn['kill'];
+  // `deps <target> <signal>` or `child <signal>`, in order.
+  readonly signals: string[];
+}
+
+// Starts no process, so the exit and the watchdog deadline land at chosen
+// times. After the exit the null-signal check answers present `present`
+// times, as a reused group number would, then ESRCH.
+function scriptedLeader(exitAfterMs: number | undefined, present: number): Scripted {
+  const signals: string[] = [];
+  let child: ScriptedChild | undefined;
+  let presentLeft = present;
+  const exited = (): boolean =>
+    child !== undefined && (child.exitCode !== null || child.signalCode !== null);
+  const end = (code: number | null, signal: NodeJS.Signals | null): void => {
+    const ending = child;
+    if (ending === undefined || exited()) return;
+    ending.exitCode = code;
+    ending.signalCode = signal;
+    ending.emit('exit', code, signal);
+    ending.stdout.end();
+    ending.stderr.end();
+    setImmediate(() => ending.emit('close', code, signal));
+  };
+  const spawn = (): ScriptedChild => {
+    const started = Object.assign(new EventEmitter(), {
+      pid: 4_200_001,
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill: (signal?: NodeJS.Signals | number): boolean => {
+        signals.push(`child ${String(signal)}`);
+        setImmediate(() => end(null, 'SIGKILL'));
+        return true;
+      },
+    }) as ScriptedChild;
+    child = started;
+    setImmediate(() => started.emit('spawn'));
+    if (exitAfterMs !== undefined) setTimeout(() => end(0, null), exitAfterMs);
+    return started;
+  };
+  const kill = (target: number, signal: NodeJS.Signals | 0): void => {
+    signals.push(`deps ${target} ${String(signal)}`);
+    if (signal !== 0) {
+      setImmediate(() => end(null, signal));
+      return;
+    }
+    if (!exited()) return;
+    if (presentLeft > 0) {
+      presentLeft -= 1;
+      return;
+    }
+    throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+  };
+  return { spawn: spawn as unknown as GuardedSpawn['spawn'], kill, signals };
+}
+
 suite('Codex process group — POSIX signalling failures', () => {
   suiteSetup(function () {
     if (process.platform === 'win32') this.skip();
@@ -114,6 +188,7 @@ suite('Codex process group — POSIX signalling failures', () => {
     guards = [];
     setCurrentTest(undefined);
     try {
+      for (const guard of current) await guard.stopNativeChildren();
       for (const guard of current) guard.assertClean();
     } finally {
       for (const guard of current) {
@@ -258,5 +333,120 @@ suite('Codex process group — POSIX signalling failures', () => {
       // Without a usable group id there is no evidence, so no confirmation.
       assert.deepEqual(reports, ['pending', 'unconfirmed'], label);
     }
+  });
+
+  // Once the exit is reported the leader has been reaped, and its group number
+  // may belong to someone else: every later trigger must stay silent, and only
+  // ESRCH confirms. An attempt cancelled before the exit still ends its group.
+  test(PROCESS_GROUP_TEST_TITLES[3], async function () {
+    this.timeout(TEST_TIMEOUT_MS);
+    // A real fake that exits at once; its group answers present five times.
+    let presentLeft = 5;
+    const fake = makeGuard(root, {
+      plan: { codex: { kind: 'app-server', behaviour: 'exit-early' } },
+      nullSignalPresent: (target) => {
+        if (target >= 0 || presentLeft === 0) return false;
+        presentLeft -= 1;
+        return true;
+      },
+    });
+    const reports: CodexChildCleanup[] = [];
+    const probesAtReport: string[][] = [];
+    const controller = new AbortController();
+    const result = await runGuardedExchange(request(root, controller.signal), fake, {
+      cleanup: (value) => {
+        reports.push(value);
+        const leader = fake.children[0]?.pid;
+        probesAtReport.push(leader === undefined ? [] : groupProbes(fake, leader));
+      },
+    });
+    assert.equal(result.found, true);
+    const [leader] = fake.children;
+    const pid = leader.pid;
+    assert.ok(pid !== undefined);
+    const answered = await waitFor(() => groupProbes(fake, pid).includes('present'));
+    assert.ok(answered, 'the group number never answered present');
+    controller.abort();
+    result.kill();
+    leader.child.emit('error', new Error('a late error after the exit'));
+    const atTriggers = { reports: [...reports], presentLeft };
+    assert.ok(await waitFor(() => ended(reports), CLEANUP_WAIT_MS), 'cleanup never ended');
+    await leader.closed;
+
+    // The watchdog's deadline passes inside the present window: scripted, so
+    // the exit comes at 10 ms and the deadline at 100 ms.
+    fs.mkdirSync(path.join(root, 'watchdog'));
+    const watchdogGuard = makeGuard(path.join(root, 'watchdog'), { plan: {} });
+    const exitsFirst = scriptedLeader(10, 5);
+    const watchdogReports: CodexChildCleanup[] = [];
+    const watchdogStart = Date.now();
+    await runGuardedExchange(
+      { ...request(watchdogGuard.root, new AbortController().signal), timeoutMs: 50 },
+      { ...watchdogGuard, spawn: exitsFirst.spawn, kill: exitsFirst.kill },
+      { cleanup: (value) => watchdogReports.push(value) },
+    );
+    assert.ok(await waitFor(() => ended(watchdogReports), CLEANUP_WAIT_MS));
+    assert.ok(await waitFor(() => Date.now() - watchdogStart > 150));
+
+    // Cancelled before its exit: the leader is still ours, so the group ends once.
+    fs.mkdirSync(path.join(root, 'cancel'));
+    const cancelGuard = makeGuard(path.join(root, 'cancel'), { plan: {} });
+    const runs = scriptedLeader(undefined, 0);
+    const cancelReports: CodexChildCleanup[] = [];
+    const cancel = new AbortController();
+    const running = await runGuardedExchange(
+      request(cancelGuard.root, cancel.signal),
+      { ...cancelGuard, spawn: runs.spawn, kill: runs.kill },
+      { cleanup: (value) => cancelReports.push(value) },
+    );
+    cancel.abort();
+    assert.ok(await waitFor(() => ended(cancelReports), CLEANUP_WAIT_MS));
+    running.kill();
+    cancel.abort();
+
+    const terminating = (signals: readonly string[]): string[] =>
+      signals.filter((entry) => !entry.endsWith(' 0'));
+    const probes = (signals: readonly string[]): number =>
+      signals.filter((entry) => entry.endsWith(' 0')).length;
+    assert.deepEqual(
+      {
+        exitedFirst: {
+          terminationSignals: terminationSignals(fake).map((call) => `${call.via} ${call.target}`),
+          triggersInsideWindow: atTriggers.presentLeft > 0 && atTriggers.presentLeft < 5,
+          reportsAtTriggers: atTriggers.reports,
+          probes: groupProbes(fake, pid),
+          reports,
+          probesAtReport,
+        },
+        watchdog: {
+          terminationSignals: terminating(exitsFirst.signals),
+          probes: probes(exitsFirst.signals),
+          reports: watchdogReports,
+        },
+        cancelledFirst: {
+          terminationSignals: terminating(runs.signals),
+          reports: cancelReports,
+        },
+      },
+      {
+        exitedFirst: {
+          terminationSignals: [],
+          triggersInsideWindow: true,
+          reportsAtTriggers: ['pending'],
+          probes: ['present', 'present', 'present', 'present', 'present', 'ESRCH'],
+          reports: ['pending', 'confirmed'],
+          probesAtReport: [[], ['present', 'present', 'present', 'present', 'present', 'ESRCH']],
+        },
+        watchdog: {
+          terminationSignals: [],
+          probes: 6,
+          reports: ['pending', 'confirmed'],
+        },
+        cancelledFirst: {
+          terminationSignals: ['deps -4200001 SIGKILL'],
+          reports: ['pending', 'confirmed'],
+        },
+      },
+    );
   });
 });

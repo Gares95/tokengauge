@@ -181,6 +181,9 @@ export interface GuardedSpawn {
   assertClean(): void;
   waitForChildrenClosed(boundMs?: number): Promise<void>;
   killRemaining(): void;
+  // Teardown: ends every native child a fake launcher logged through the
+  // fixture's stop file, never a signal, and waits for it under a bound.
+  stopNativeChildren(boundMs?: number): Promise<void>;
 }
 
 export interface GuardedSpawnOptions {
@@ -194,6 +197,9 @@ export interface GuardedSpawnOptions {
   readonly killFault?: (target: number, signal: NodeJS.Signals | 0) => string | undefined;
   // Test-only: the pid the runner sees on every started fixture.
   readonly forcedPid?: { readonly value: number | undefined };
+  // Test-only: answer the runner's null-signal check of that target as present
+  // without calling process.kill, as a reused group number would.
+  readonly nullSignalPresent?: (target: number) => boolean;
 }
 
 // An absolute path no plan can name: the self-tests use it to prove that an
@@ -538,6 +544,30 @@ function realPathOrUndefined(file: string): string | undefined {
   }
 }
 
+function logLinesOf(logPath: string): string[] {
+  if (logPath === '' || !fs.existsSync(logPath)) return [];
+  return fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean);
+}
+
+// An existence check only: it delivers nothing, and a reused pid can only make
+// teardown wait and fail, never reach another process.
+function pidExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+async function pollUntil(condition: () => boolean, boundMs: number): Promise<boolean> {
+  const deadline = Date.now() + boundMs;
+  while (!condition() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return condition();
+}
+
 export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
   const { root, plan } = options;
   const expectedCwd = options.cwd ?? root;
@@ -817,6 +847,10 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
     const termination = signal !== 0;
     const logBytes = termination ? logSize(owner.logPath) : 0;
     const requests = owner.terminationRequests as TerminationRequest[];
+    if (signal === 0 && options.nullSignalPresent?.(target) === true) {
+      signals.push({ target, signal, via: 'deps', outcome: 'present' });
+      return;
+    }
     const fault = options.killFault?.(target, signal);
     try {
       if (fault !== undefined) {
@@ -832,6 +866,18 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
     signals.push({ target, signal, via: 'deps', outcome: 'delivered' });
     if (termination) requests.push({ succeeded: true, logBytes });
   };
+
+  // The native child each fake launcher logged, with the launcher's log.
+  const nativeChildren = (): { readonly pid: number; readonly logPath: string }[] =>
+    children.flatMap((entry) => {
+      if (entry.mapped !== 'fake-launcher') return [];
+      const line = logLinesOf(entry.logPath).find((candidate) => candidate.startsWith('child '));
+      const pid = line === undefined ? Number.NaN : Number(line.slice('child '.length));
+      return Number.isInteger(pid) && pid > 1 ? [{ pid, logPath: entry.logPath }] : [];
+    });
+
+  const nativeRunning = (native: { readonly pid: number; readonly logPath: string }): boolean =>
+    !logLinesOf(native.logPath).includes(`stopped ${native.pid}`) && pidExists(native.pid);
 
   return {
     root,
@@ -849,6 +895,10 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
       const open = children.filter((entry) => !entry.isClosed());
       const described = open.map((entry) => `${entry.mapped} pid ${entry.pid}`);
       assert.deepEqual(described, [], `children that never closed: ${described.join(', ')}`);
+      const running = nativeChildren()
+        .filter(nativeRunning)
+        .map((native) => `native pid ${native.pid}`);
+      assert.deepEqual(running, [], `native children still running: ${running.join(', ')}`);
     },
     async waitForChildrenClosed(boundMs = 2_000): Promise<void> {
       let timer: NodeJS.Timeout | undefined;
@@ -872,6 +922,11 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
         }
         entry.child.kill('SIGKILL');
       }
+    },
+    async stopNativeChildren(boundMs = 2_000): Promise<void> {
+      const natives = nativeChildren();
+      for (const native of natives) fs.writeFileSync(`${native.logPath}.stop`, '');
+      await pollUntil(() => !natives.some(nativeRunning), boundMs);
     },
   };
 }

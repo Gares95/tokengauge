@@ -35,6 +35,7 @@ import {
   type GuardedChild,
   type GuardedSpawn,
   type GuardPlan,
+  OWNS_PROCESS_GROUPS,
   runGuardedExchange,
   setCurrentTest,
   terminationSignals,
@@ -238,6 +239,7 @@ suite('Codex process lifecycle — guarded Node fakes', () => {
       uncaughtListener = undefined;
     }
     try {
+      await current?.stopNativeChildren();
       current?.assertClean();
     } finally {
       current?.killRemaining();
@@ -483,6 +485,10 @@ suite('Codex process lifecycle — guarded Node fakes', () => {
     await endUnrelated(unrelated);
   });
 
+  // The launcher's exit is reported only after libuv has reaped it, so its
+  // group number may no longer be TokenGauge's: nothing may be signalled to
+  // end it. On Windows the Node fixture launcher's job object, not TokenGauge,
+  // ends the native child when the launcher exits.
   test(LIFECYCLE_TEST_TITLES[8], async () => {
     const unrelatedPath = fakeCodexPath(path.join(root, 'other'));
     const fake = makeGuard({
@@ -498,27 +504,73 @@ suite('Codex process lifecycle — guarded Node fakes', () => {
       cleanup.observer,
     );
     assert.equal(result.found, true);
+    assert.ok(result.exchange !== null);
     const own = ownChild(fake);
     assert.ok(own !== undefined);
+    let staleResult = false;
+    void result.exchange.readResult(1).then(() => {
+      staleResult = true;
+    });
     const launched = await waitFor(() => childPid(own) !== undefined);
     assert.ok(launched, 'the launcher never started a child');
     const nativePid = childPid(own);
     assert.ok(nativePid !== undefined);
 
     // Nothing cancels: the launcher's own exit ends the exchange.
+    assert.ok(await waitFor(() => cleanup.reports.length > 0), 'the exit was never reported');
+    const stdio = [own.child.stdin, own.child.stdout, own.child.stderr];
+    const writes = own.stdinWrites();
+    result.exchange.writeLine(INITIALIZE);
+    fs.writeFileSync(`${own.logPath}.reply`, '');
+    const lateReply = (): boolean => logLines(own).includes(`late reply ${nativePid}`);
+    const replied = OWNS_PROCESS_GROUPS ? await waitFor(lateReply) : lateReply();
     assert.ok(await waitFor(() => cleanupEnded(cleanup), CLEANUP_WAIT_MS));
-    assert.ok(await waitFor(() => !isAlive(nativePid)), "the launcher's native child survived");
-    assert.ok(await waitFor(() => own.isClosed()), 'the launcher never closed');
-
-    assert.deepEqual(cleanup.reports, ['pending', 'confirmed']);
-    assert.deepEqual(cleanup.evidence, [false, true]);
-    const sweeps = terminationSignals(fake);
-    assert.equal(sweeps.length, 1, 'one sweep after the leader exited');
-    assert.ok(own.pid !== undefined && Math.abs(sweeps[0].target) === own.pid);
+    const nativeAtBound = OWNS_PROCESS_GROUPS
+      ? isAlive(nativePid)
+      : !(await waitFor(() => !isAlive(nativePid)));
     controller.abort();
-    assert.equal(terminationSignals(fake).length, 1, 'a later abort signals nothing');
+    result.kill();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const depsSignals = fake.signals.filter((call) => call.via === 'deps');
+    const observed = {
+      terminationSignals: terminationSignals(fake).map(
+        (call) => `${call.via} ${call.target} ${String(call.signal)}`,
+      ),
+      depsSignals: [...new Set(depsSignals.map((call) => call.signal))],
+      stdioDestroyed: stdio.map((stream) => stream?.destroyed),
+      writesAfterExit: own.stdinWrites() - writes,
+      lateReplySent: replied,
+      staleResult,
+      nativeAliveAtBound: nativeAtBound,
+      reports: cleanup.reports,
+      evidence: cleanup.evidence,
+    };
     assertSpared(fake, unrelated);
     await endUnrelated(unrelated);
+    assert.deepEqual(observed, {
+      terminationSignals: [],
+      depsSignals: OWNS_PROCESS_GROUPS ? [0] : [],
+      stdioDestroyed: [true, true, true],
+      writesAfterExit: 0,
+      lateReplySent: OWNS_PROCESS_GROUPS,
+      staleResult: false,
+      nativeAliveAtBound: OWNS_PROCESS_GROUPS,
+      reports: OWNS_PROCESS_GROUPS ? ['pending', 'unconfirmed'] : ['pending', 'confirmed'],
+      evidence: OWNS_PROCESS_GROUPS ? [false, false] : [false, true],
+    });
+
+    // The harness, not TokenGauge, ends what was left running: through the
+    // fixture's stop file, with no signal.
+    const signalsBefore = fake.signals.length;
+    if (OWNS_PROCESS_GROUPS) {
+      assert.throws(() => fake.assertClean(), /native children still running/);
+    }
+    await fake.stopNativeChildren();
+    assert.ok(await waitFor(() => !isAlive(nativePid)), 'the native child never stopped');
+    if (OWNS_PROCESS_GROUPS) assert.ok(logLines(own).includes(`stopped ${nativePid}`));
+    assert.equal(fake.signals.length, signalsBefore, 'a signal was sent after the exchange ended');
+    fake.assertClean();
   });
 
   test(LIFECYCLE_TEST_TITLES[9], async () => {

@@ -4,7 +4,8 @@
 // `primary` (5 hours) or `secondary` (weekly). Windows are accepted only with
 // `reply`; given any, the reply carries exactly those windows instead of the
 // fixture's, so a window left out is omitted from the reply.
-// The log holds only this process's pid and the method names it received.
+// The log holds only this process's pid and the method names it received,
+// plus, for `stdin-deaf`, a late-reply line and a stop line with its pid.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -76,6 +77,38 @@ function stayAlive() {
   setInterval(() => {}, 60_000);
 }
 
+const STOP_POLL_MS = 50;
+const MAX_LIFETIME_MS = 60_000;
+
+// TokenGauge may leave this process running (a launcher that exits first), so
+// the harness ends it without a signal: `<log>.stop` makes it exit, and the
+// lifetime bound ends it if no harness ever does. `<log>.reply` asks it once
+// for a reply nobody requested on the inherited stdout; a test creates that
+// file only after the launcher's exit was reported.
+function stayDeaf() {
+  let replied = false;
+  let reported = false;
+  const reportReply = () => {
+    if (reported) return;
+    reported = true;
+    log(`late reply ${process.pid}`);
+  };
+  process.on('SIGPIPE', () => {});
+  process.stdout.on('error', reportReply);
+  setInterval(() => {
+    if (fs.existsSync(`${logPath}.stop`)) {
+      log(`stopped ${process.pid}`);
+      process.exit(0);
+    }
+    if (!replied && fs.existsSync(`${logPath}.reply`)) {
+      replied = true;
+      const line = `${JSON.stringify({ jsonrpc: '2.0', id: 1, result: fixture.initialize })}\n`;
+      process.stdout.write(line, reportReply);
+    }
+  }, STOP_POLL_MS);
+  setTimeout(() => process.exit(0), MAX_LIFETIME_MS).unref();
+}
+
 function reply(id, method) {
   if (method === 'initialize') {
     send({ jsonrpc: '2.0', id, result: fixture.initialize });
@@ -137,7 +170,7 @@ if (!BEHAVIOURS.has(behaviour) || typeof logPath !== 'string' || !windowsAllowed
 } else {
   log(`pid ${process.pid}`);
   if (behaviour === 'stdin-deaf') {
-    stayAlive();
+    stayDeaf();
   } else if (behaviour !== 'exit-early') {
     serve();
   }
