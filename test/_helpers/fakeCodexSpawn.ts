@@ -73,6 +73,8 @@ export interface PlannedAppServer {
   readonly behaviour: FakeAppServerBehaviour;
   // Only with `reply`.
   readonly reply?: FakeReply;
+  // The fake keeps running after its stdin ends, until the harness stops it.
+  readonly keepAliveAfterInput?: boolean;
 }
 
 export interface PlannedLauncher {
@@ -796,7 +798,9 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
         logPath,
         ...replyArgs(entry.reply),
       ];
-      return startFixture(requested, 'fake-app-server', fixtureArgs, checked, () => ({}));
+      const keepAlive: Record<string, string> =
+        entry.keepAliveAfterInput === true ? { TG_FAKE_KEEP_ALIVE: '1' } : {};
+      return startFixture(requested, 'fake-app-server', fixtureArgs, checked, () => keepAlive);
     }
     const fixtureArgs = (logPath: string) => [entry.mode, logPath, entry.childBehaviour];
     return startFixture(requested, 'fake-launcher', fixtureArgs, checked, () => ({}));

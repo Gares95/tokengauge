@@ -1139,11 +1139,18 @@ suite('Cockpit runtime — Codex probe attempt diagnostics', () => {
     behaviour: FakeAppServerBehaviour,
     killFault?: GuardedSpawnOptions['killFault'],
     childKillFault?: GuardedSpawnOptions['childKillFault'],
+    keepAliveAfterInput = false,
   ): GuardedSpawn {
     const guardRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-codex-attempt-'));
     const fake = createGuardedSpawn({
       root: guardRoot,
-      plan: { codex: { kind: 'app-server', behaviour } },
+      plan: {
+        codex: {
+          kind: 'app-server',
+          behaviour,
+          ...(keepAliveAfterInput ? { keepAliveAfterInput } : {}),
+        },
+      },
       allowedEnvKeys: ['PATH', 'HOME', 'SHELL'],
       ...(killFault !== undefined ? { killFault } : {}),
       ...(childKillFault !== undefined ? { childKillFault } : {}),
@@ -1332,11 +1339,12 @@ suite('Cockpit runtime — Codex probe attempt diagnostics', () => {
     this.timeout(PROCESS_TEST_TIMEOUT_MS);
     // Refuses every group signal, so on POSIX the runner cannot confirm the
     // group gone; Windows has no group, so there the child's own termination is
-    // refused and the child stays alive.
+    // refused, and the child must outlive its closed stdin to stay alive.
     const refusing = startGuard(
       'hang-ratelimits',
       (target) => (target < 0 ? 'EPERM' : undefined),
       OWNS_PROCESS_GROUPS ? undefined : () => true,
+      !OWNS_PROCESS_GROUPS,
     );
     const replying = startGuard('reply');
     const sink: SinkEntry[] = [];

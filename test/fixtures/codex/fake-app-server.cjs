@@ -5,7 +5,8 @@
 // `reply`; given any, the reply carries exactly those windows instead of the
 // fixture's, so a window left out is omitted from the reply.
 // The log holds only this process's pid and the method names it received,
-// plus, for `stdin-deaf`, a late-reply line and a stop line with its pid.
+// plus, for `stdin-deaf`, a late-reply line and a stop line with its pid, and,
+// with TG_FAKE_KEEP_ALIVE=1, an input-closed line and a stop line.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -109,6 +110,19 @@ function stayDeaf() {
   setTimeout(() => process.exit(0), MAX_LIFETIME_MS).unref();
 }
 
+// With TG_FAKE_KEEP_ALIVE=1 a serving fake outlives the end of its input, as a
+// process that ignores a closed stdin does, so only the harness ends it: through
+// `<log>.stop` or the lifetime bound, never a signal.
+function stayUntilStopped() {
+  setInterval(() => {
+    if (fs.existsSync(`${logPath}.stop`)) {
+      log(`stopped ${process.pid}`);
+      process.exit(0);
+    }
+  }, STOP_POLL_MS);
+  setTimeout(() => process.exit(0), MAX_LIFETIME_MS).unref();
+}
+
 function reply(id, method) {
   if (method === 'initialize') {
     send({ jsonrpc: '2.0', id, result: fixture.initialize });
@@ -147,6 +161,12 @@ function onRequest(lines, message) {
 
 function serve() {
   const lines = readline.createInterface({ input: process.stdin });
+  if (process.env.TG_FAKE_KEEP_ALIVE === '1') {
+    lines.once('close', () => {
+      log('input closed');
+      stayUntilStopped();
+    });
+  }
   lines.on('line', (line) => {
     let message;
     try {

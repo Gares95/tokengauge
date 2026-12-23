@@ -163,6 +163,34 @@ suite('Fake Codex spawn: fail-closed harness', () => {
     assert.equal(fake.signals.length, 1, 'teardown went through the refusing wrapper');
   });
 
+  test('A fake kept alive after its input ends stays running until the stop file ends it', async () => {
+    const fake = makeGuard({
+      codex: { kind: 'app-server', behaviour: 'hang-ratelimits', keepAliveAfterInput: true },
+    });
+    const child = fake.spawn('codex', ['app-server'], appServerOptions());
+    const [started] = fake.children;
+    const lines = (): string[] => (fs.existsSync(started.logPath) ? logLines(started.logPath) : []);
+    const until = async (condition: () => boolean): Promise<boolean> => {
+      const deadline = performance.now() + 1_000;
+      while (!condition() && performance.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      return condition();
+    };
+    assert.ok(await until(() => lines().includes(`pid ${child.pid}`)), 'the fake never started');
+
+    child.stdin?.end();
+    assert.ok(await until(() => lines().includes('input closed')), 'the input never closed');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(started.hasExited(), false, 'the fake exited when its input ended');
+    assert.equal(started.isClosed(), false);
+
+    fs.writeFileSync(`${started.logPath}.stop`, '');
+    await started.closed;
+    assert.ok(lines().includes(`stopped ${child.pid}`), lines().join(', '));
+    assert.deepEqual(fake.signals, [], 'a signal ended the fake');
+  });
+
   test('Runner options outside the expected shape are refused before anything starts', () => {
     const shell = fakeShellPath(root);
     const fake = makeGuard({
