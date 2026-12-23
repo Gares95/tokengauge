@@ -293,7 +293,15 @@ read only when the Claude card is visible, as described under [Sources](#sources
    TokenGauge does not ask for API keys or provider secrets. When the probe is
    enabled and the Codex card is visible, TokenGauge performs a fresh check when
    it activates. Turning the probe off clears displayed Codex status and stops
-   future probes without changing your setting for you.
+   future probes without changing your setting for you. A probe already in
+   progress is cancelled, and TokenGauge ends the process it started for it: on
+   Linux and macOS it starts the probe in its own process group and ends that
+   group; on Windows it ends the process it started directly. Cockpit
+   Diagnostics and the Source Doctor report that cleanup as confirmed only when
+   TokenGauge sees the processes gone, and report a cleanup it cannot confirm as
+   unconfirmed. Cancellation cannot stop a helper that detaches into its own
+   session, no cleanup runs if the editor's extension host crashes, and a
+   request already sent to the provider may still complete there.
 
 TokenGauge shows honest unavailable, stale, disabled, and degraded states while
 native status is missing or waiting for fresh data. It does not parse logs,
@@ -743,8 +751,12 @@ snapshot is picked up as it happens. In snapshot directory mode there is
 no file watcher: directory mode is poll-only, and changes appear on the
 next poll (at most about 15 seconds). The Codex probe runs at most once per 60
 seconds in the background (a manual refresh forces one when the probe is
-enabled), and its sample stays fresh for about 2 minutes before reading last
-known. Claude limit values older than about 5 minutes are marked stale (cost
+enabled), and if no further probe succeeds its sample stays fresh for about 2
+minutes before reading last known. A Codex value that no probe has confirmed
+for about 5 minutes, or that TokenGauge keeps after a failed check, also reads
+last known, and a newer probe reporting a lower value in the same usage window
+does not refresh the freshness of a higher value TokenGauge keeps. Claude limit
+values older than about 5 minutes are marked stale (cost
 tolerates up to an hour). In snapshot directory mode a session counts as active
 while its file was rewritten within about 90 seconds, and the single-file
 multiple-writers warning clears within the same window once the competing
