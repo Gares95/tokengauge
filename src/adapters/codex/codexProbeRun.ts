@@ -68,7 +68,7 @@ export function createCodexProbeRun(
               runner: async (request) => {
                 deps.onSpawnAttempt();
                 const runnerModule = await import('./spawnCodexAppServer.js');
-                const runResult = await runnerModule.spawnCodexAppServerExchange(
+                return runnerModule.spawnCodexAppServerExchange(
                   {
                     ...request,
                     onExit: (bucket) => {
@@ -79,6 +79,7 @@ export function createCodexProbeRun(
                   deps.spawnDeps ?? runnerModule.DEFAULT_CODEX_SPAWN_DEPS,
                   {
                     started: () => attempt.childStarted(),
+                    resolved: (label, stage) => attempt.cliResolver(label, stage),
                     cleanup: (value) => {
                       // A newer attempt owns the diagnostics; a failed cleanup of
                       // this one must still be told somewhere.
@@ -93,11 +94,6 @@ export function createCodexProbeRun(
                     },
                   },
                 );
-                attempt.cliResolver(
-                  runResult.cliResolver ?? 'not_found',
-                  runResult.cliResolverStage ?? 'nvm_not_found',
-                );
-                return runResult;
               },
               extensionVersion: deps.extensionVersion,
               diagnostics: deps.diagnostics,

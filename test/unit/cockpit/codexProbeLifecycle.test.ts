@@ -18,10 +18,11 @@
 
 import * as assert from 'node:assert/strict';
 import type { SpawnOptions } from 'node:child_process';
-import { getEventListeners } from 'node:events';
+import { EventEmitter, getEventListeners } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { createCodexProbeAttemptRecorder } from '../../../src/adapters/codex/CodexProbeAttemptRecorder';
 import type { CodexChildCleanup } from '../../../src/adapters/codex/spawnCodexAppServer';
 import { type CockpitRuntime, createCockpitRuntime } from '../../../src/cockpit/CockpitRuntime';
@@ -31,6 +32,7 @@ import {
   createGuardedProbeRun,
   createGuardedSpawn,
   type FakeAppServerBehaviour,
+  fakeShellPath,
   type GuardedChild,
   type GuardedSpawn,
   type RecordingAttemptRecorder,
@@ -597,5 +599,203 @@ suite('Codex probe lifecycle across loop disposal', () => {
     const methods = logLines(child).filter((line) => line.startsWith('method '));
     assert.deepEqual(methods, ['method initialize'], 'nothing may be sent after the abort');
     assert.deepEqual(fake.starts, [APP_SERVER_START]);
+  });
+});
+
+type ScriptedBehaviour =
+  | 'enoent'
+  | 'shell-hang'
+  | 'shell-empty'
+  | 'app-server-hang'
+  | 'app-server-reply';
+
+interface ScriptedChild extends EventEmitter {
+  readonly pid: number | undefined;
+  readonly stdin: PassThrough;
+  readonly stdout: PassThrough;
+  readonly stderr: PassThrough;
+  exitCode: number | null;
+  signalCode: NodeJS.Signals | null;
+  kill(signal?: NodeJS.Signals | number): boolean;
+}
+
+interface Scripted {
+  readonly spawn: GuardedSpawn['spawn'];
+  readonly kill: GuardedSpawn['kill'];
+  readonly requested: string[];
+}
+
+// Children that never start a process: the runner sees the spawn, stdio, exit
+// and close events a real child would report, and its signals reach only these
+// objects, never process.kill.
+function scriptedSpawn(
+  plan: Readonly<Record<string, ScriptedBehaviour>>,
+  onSpawn: (command: string) => void,
+): Scripted {
+  const children: ScriptedChild[] = [];
+  const requested: string[] = [];
+  let nextPid = 4_100_000;
+  const end = (child: ScriptedChild, code: number | null, signal: NodeJS.Signals | null): void => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.exitCode = code;
+    child.signalCode = signal;
+    setImmediate(() => {
+      child.emit('exit', code, signal);
+      child.stdout.end();
+      child.stderr.end();
+      child.emit('close', code, signal);
+    });
+  };
+  const make = (behaviour: ScriptedBehaviour, command: string): ScriptedChild => {
+    nextPid += 1;
+    const child = Object.assign(new EventEmitter(), {
+      pid: behaviour === 'enoent' ? undefined : nextPid,
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill: (signal?: NodeJS.Signals | number): boolean => {
+        if (behaviour === 'enoent') return false;
+        end(child, null, typeof signal === 'string' ? signal : 'SIGTERM');
+        return true;
+      },
+    }) as ScriptedChild;
+    children.push(child);
+    if (behaviour === 'enoent') {
+      const error = Object.assign(new Error(`spawn ${command} ENOENT`), { code: 'ENOENT' });
+      process.nextTick(() => {
+        child.emit('error', error);
+        child.stdin.destroy();
+        child.stdout.end();
+        child.stderr.end();
+        child.emit('close', -2, null);
+      });
+      return child;
+    }
+    if (behaviour === 'shell-empty') setImmediate(() => end(child, 0, null));
+    if (behaviour === 'app-server-hang' || behaviour === 'app-server-reply') {
+      setImmediate(() => child.emit('spawn'));
+    }
+    if (behaviour === 'app-server-reply') {
+      let buffered = '';
+      child.stdin.on('data', (chunk: Buffer) => {
+        buffered += chunk.toString('utf8');
+        const lines = buffered.split('\n');
+        buffered = lines.pop() ?? '';
+        for (const line of lines) {
+          const message = JSON.parse(line) as { id?: number; method?: string };
+          const resetsAt = Math.floor(Date.now() / 1000) + 3_600;
+          const window = { usedPercent: 6, windowDurationMins: 300, resetsAt };
+          const result =
+            message.method === 'initialize'
+              ? { userAgent: 'codex_cli_rs/0.0.0' }
+              : { rateLimits: { limitId: 'codex', primary: window } };
+          if (typeof message.id !== 'number') continue;
+          const reply = JSON.stringify({ jsonrpc: '2.0', id: message.id, result });
+          child.stdout.write(`${reply}\n`);
+        }
+      });
+    }
+    return child;
+  };
+  const spawn = (command: string): ScriptedChild => {
+    requested.push(command);
+    const behaviour = plan[command];
+    if (behaviour === undefined) throw new Error(`scripted spawn: unplanned ${command}`);
+    const child = make(behaviour, command);
+    onSpawn(command);
+    return child;
+  };
+  const kill = (target: number, signal: NodeJS.Signals | 0): void => {
+    const child = children.find((candidate) => candidate.pid === Math.abs(target));
+    const gone = child === undefined || child.exitCode !== null || child.signalCode !== null;
+    if (signal === 0 || child === undefined) {
+      if (gone) throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+      return;
+    }
+    end(child, null, signal);
+  };
+  return { spawn: spawn as unknown as GuardedSpawn['spawn'], kill, requested };
+}
+
+suite('Codex probe run: resolver facts only from a completed resolution', () => {
+  setup(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-codex-resolver-'));
+    guard = undefined;
+  });
+
+  teardown(() => {
+    const current = guard;
+    guard = undefined;
+    try {
+      current?.assertClean();
+      assert.deepEqual(current?.starts ?? [], [], 'no guarded start');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  async function runScripted(
+    plan: (root: string) => Readonly<Record<string, ScriptedBehaviour>>,
+    abortOn: string | undefined,
+  ) {
+    const fake = createGuardedSpawn({ root, plan: {}, allowedEnvKeys: ALLOWED_ENV_KEYS });
+    guard = fake;
+    const controller = new AbortController();
+    const scripted = scriptedSpawn(plan(root), (command) => {
+      if (command === abortOn) queueMicrotask(() => controller.abort());
+    });
+    const recorder = createCodexProbeAttemptRecorder({ now: () => new Date() });
+    const probeRun = createGuardedProbeRun(
+      { ...fake, spawn: scripted.spawn, kill: scripted.kill },
+      { recorder },
+    );
+    const outcome = await settle(probeRun(controller.signal));
+    return { outcome, snapshot: recorder.snapshot(), requested: scripted.requested };
+  }
+
+  test('A-25 an abort during the login-shell lookup leaves both resolver facts not_reached', async () => {
+    const shell = fakeShellPath(root);
+    const { outcome, snapshot, requested } = await runScripted(
+      () => ({ codex: 'enoent', [shell]: 'shell-hang' }),
+      shell,
+    );
+    assert.ok('error' in outcome, 'the cancelled run rejects');
+    assert.deepEqual(requested, ['codex', shell]);
+    assert.equal(snapshot.outcome, 'cancelled');
+    assert.equal(snapshot.stage, 'idle');
+    assert.equal(snapshot.cliResolver, 'not_reached');
+    assert.equal(snapshot.cliResolverStage, 'not_reached');
+  });
+
+  test('A-26 an abort after the executable was resolved and before its spawn event keeps the genuine labels', async () => {
+    const shell = fakeShellPath(root);
+    const userBin = path.join(root, '.local', 'bin', 'codex');
+    fs.mkdirSync(path.dirname(userBin), { recursive: true });
+    fs.writeFileSync(userBin, '', { mode: 0o755 });
+    fs.chmodSync(userBin, 0o755);
+    const { outcome, snapshot, requested } = await runScripted(
+      () => ({ codex: 'enoent', [shell]: 'shell-empty', [userBin]: 'app-server-hang' }),
+      userBin,
+    );
+    assert.ok('error' in outcome, 'the cancelled run rejects');
+    assert.deepEqual(requested, ['codex', shell, userBin]);
+    assert.equal(snapshot.outcome, 'cancelled');
+    assert.equal(snapshot.stage, 'spawned');
+    assert.equal(snapshot.cliResolver, 'user_bin');
+    assert.equal(snapshot.cliResolverStage, 'user_bin_found');
+  });
+
+  test('A-27 a completed probe keeps the genuine labels', async () => {
+    const { outcome, snapshot, requested } = await runScripted(
+      () => ({ codex: 'app-server-reply' }),
+      undefined,
+    );
+    assert.ok('value' in outcome, 'the probe run resolves');
+    assert.deepEqual(requested, ['codex']);
+    assert.equal(snapshot.outcome, 'succeeded');
+    assert.equal(snapshot.cliResolver, 'extension_path');
+    assert.equal(snapshot.cliResolverStage, 'extension_path_found');
   });
 });

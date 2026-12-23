@@ -499,6 +499,7 @@ const RESOLVER_STAGES: Record<CodexCliResolverStage, true> = {
   nvm_found: true,
   nvm_not_found: true,
 };
+const NOT_REACHED = { not_reached: true } as const;
 const OUTCOMES: Record<CodexProbeOutcome, true> = {
   never_run: true,
   in_progress: true,
@@ -569,8 +570,8 @@ const FACT_RULES: Readonly<Record<string, FactRule>> = {
   'stderr seen': BOOLEAN,
   'stdout chunks': { kind: 'count' },
   'child exit': closedLabels(EXIT_BUCKETS),
-  'cli resolver': closedLabels(RESOLVERS),
-  'cli resolver stage': closedLabels(RESOLVER_STAGES),
+  'cli resolver': closedLabels({ ...RESOLVERS, ...NOT_REACHED }),
+  'cli resolver stage': closedLabels({ ...RESOLVER_STAGES, ...NOT_REACHED }),
   'attempt outcome': closedLabels(OUTCOMES),
   'child cleanup': closedLabels(CLEANUPS),
   'previous completed result': closedLabels(PREVIOUS_RESULTS),
@@ -873,6 +874,25 @@ suite('Native Source Doctor — Codex probe outcome apart from its stage', () =>
     assert.notEqual(closedFactViolation('previous completed age (s)', -3), undefined);
     assert.notEqual(closedFactViolation('raw stderr', 'none'), undefined);
     assert.equal(closedFactViolation('previous completed age (s)', 'unknown'), undefined);
+    for (const name of ['cli resolver', 'cli resolver stage']) {
+      assert.equal(closedFactViolation(name, 'not_reached'), undefined, name);
+      assert.notEqual(closedFactViolation(name, 'not reached'), undefined, name);
+      assert.notEqual(closedFactViolation(name, 'not_reached yet'), undefined, name);
+    }
+  });
+
+  test('DR-10 an attempt cancelled before resolution completed reports both resolver facts as not_reached', () => {
+    const report = checkCodexNativeSource(
+      input({
+        ...ENABLED,
+        retention: retention(),
+        attempt: CANCELLED_ATTEMPTS['before any start'],
+      }),
+    );
+    const stage = findingOf(report, 'doctor_codex_probe_stage');
+    assert.equal(factOf(stage, 'attempt outcome'), 'cancelled');
+    assert.equal(factOf(stage, 'cli resolver'), 'not_reached');
+    assert.equal(factOf(stage, 'cli resolver stage'), 'not_reached');
   });
 
   test('DR-9 every input produces only the ten existing Codex rule IDs, and all of them', () => {

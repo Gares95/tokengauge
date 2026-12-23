@@ -80,8 +80,8 @@ suite('Codex probe attempt recorder', () => {
       childCleanup: 'not_started',
       previousResult: 'none',
       previousResultAgeSeconds: undefined,
-      cliResolver: 'not_found',
-      cliResolverStage: 'nvm_not_found',
+      cliResolver: 'not_reached',
+      cliResolverStage: 'not_reached',
       cwdLabel: 'unset',
     });
     recorder.begin();
@@ -396,5 +396,73 @@ suite('Codex probe attempt recorder', () => {
       assert.match(line, LINE);
       assert.ok(!line.includes('/') && !line.includes('\\'), line);
     }
+  });
+
+  test('A-20 before any attempt both resolver facts read not_reached, in the snapshot and the lines', () => {
+    const { recorder } = makeRecorder();
+    assert.equal(recorder.snapshot().cliResolver, 'not_reached');
+    assert.equal(recorder.snapshot().cliResolverStage, 'not_reached');
+    const lines = codexProbeDiagnosticsLines(recorder.snapshot());
+    assert.ok(lines.includes('- codex cli resolver: not_reached'), lines.join('\n'));
+    assert.ok(lines.includes('- codex cli resolver stage: not_reached'), lines.join('\n'));
+  });
+
+  test('A-21 an attempt cancelled before any resolution reads not_reached, never a not-found result', () => {
+    const { recorder } = makeRecorder();
+    succeed(recorder.begin());
+    const attempt = recorder.begin();
+    assert.equal(recorder.snapshot().cliResolver, 'not_reached', 'while in progress');
+    assert.equal(recorder.snapshot().cliResolverStage, 'not_reached', 'while in progress');
+    attempt.cancel();
+    const snapshot = recorder.snapshot();
+    assert.equal(snapshot.outcome, 'cancelled');
+    assert.equal(snapshot.cliResolver, 'not_reached');
+    assert.equal(snapshot.cliResolverStage, 'not_reached');
+    const lines = codexProbeDiagnosticsLines(snapshot);
+    assert.ok(lines.includes('- codex cli resolver: not_reached'), lines.join('\n'));
+    assert.ok(lines.includes('- codex cli resolver stage: not_reached'), lines.join('\n'));
+    for (const line of lines) assert.match(line, LINE);
+  });
+
+  test('A-22 a genuine not-found resolution is kept as a result when the attempt fails', () => {
+    const { recorder } = makeRecorder();
+    const attempt = recorder.begin();
+    attempt.cliResolver('not_found', 'nvm_not_found');
+    attempt.finish('failed', markers('cli_not_found'));
+    const snapshot = recorder.snapshot();
+    assert.equal(snapshot.outcome, 'failed');
+    assert.equal(snapshot.cliResolver, 'not_found');
+    assert.equal(snapshot.cliResolverStage, 'nvm_not_found');
+  });
+
+  test('A-23 a resolution reached before the cancel keeps its labels; with no start evidence the stage is idle', () => {
+    const { recorder } = makeRecorder();
+    const attempt = recorder.begin();
+    assert.equal(recorder.snapshot().cliResolver, 'not_reached', 'before the resolution');
+    attempt.cliResolver('user_bin', 'user_bin_found');
+    attempt.cancel();
+    const snapshot = recorder.snapshot();
+    assert.equal(snapshot.outcome, 'cancelled');
+    assert.equal(snapshot.stage, 'idle');
+    assert.equal(snapshot.cliResolver, 'user_bin');
+    assert.equal(snapshot.cliResolverStage, 'user_bin_found');
+  });
+
+  test('A-24 a superseded attempt reporting its resolution in the same turn as the newer begin changes nothing', () => {
+    const { recorder } = makeRecorder();
+    const older = recorder.begin();
+    const newer = recorder.begin();
+    const afterBegin = recorder.snapshot();
+    older.cliResolver('user_shell', 'user_shell_found');
+    assert.deepEqual(recorder.snapshot(), afterBegin, 'before the newer attempt resolved');
+    newer.cliResolver('extension_path', 'extension_path_found');
+    const resolved = recorder.snapshot();
+    older.cliResolver('not_found', 'nvm_not_found');
+    newer.cancel();
+    older.cliResolver('nvm', 'nvm_found');
+    const snapshot = recorder.snapshot();
+    assert.deepEqual(snapshot, { ...resolved, outcome: 'cancelled', stage: 'idle' });
+    assert.equal(snapshot.cliResolver, 'extension_path');
+    assert.equal(snapshot.cliResolverStage, 'extension_path_found');
   });
 });

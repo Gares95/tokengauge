@@ -64,6 +64,7 @@ export interface CodexChildObserver {
   // Once, on the app-server child's 'spawn' event: positive evidence that it
   // started. Never for the login-shell lookup.
   started?(): void;
+  resolved?(label: CodexCliResolverLabel, stage: CodexCliResolverStage): void;
   cleanup(value: CodexChildCleanup): void;
 }
 
@@ -86,11 +87,13 @@ export async function spawnCodexAppServerExchange(
     observer,
   );
   if (fromPath.found) {
+    observer?.resolved?.('extension_path', 'extension_path_found');
     return keepUnlessAborted(fromPath, request.signal);
   }
 
   const resolved = await resolveCodexExecutableFromUserShell(request, deps);
   if (resolved !== null) {
+    observer?.resolved?.(resolved.resolver, resolved.foundStage);
     const fromShell = await spawnCodexAppServerProcess(
       resolved.executable,
       resolved.resolver,
@@ -107,6 +110,7 @@ export async function spawnCodexAppServerExchange(
 
   const userBin = resolveCodexExecutableFromCommonUserBins(request);
   if (userBin !== null) {
+    observer?.resolved?.(userBin.resolver, userBin.foundStage);
     const fromUserBin = await spawnCodexAppServerProcess(
       userBin.executable,
       userBin.resolver,
@@ -123,6 +127,7 @@ export async function spawnCodexAppServerExchange(
 
   const nvm = resolveCodexExecutableFromNvm(request);
   if (nvm !== null) {
+    observer?.resolved?.(nvm.resolver, nvm.foundStage);
     const fromNvm = await spawnCodexAppServerProcess(
       nvm.executable,
       nvm.resolver,
@@ -138,6 +143,7 @@ export async function spawnCodexAppServerExchange(
   }
 
   request.signal?.throwIfAborted();
+  observer?.resolved?.('not_found', 'nvm_not_found');
   return notFoundResult('nvm_not_found');
 }
 

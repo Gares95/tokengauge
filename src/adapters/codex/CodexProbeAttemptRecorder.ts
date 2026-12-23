@@ -29,8 +29,8 @@ export interface CodexProbeAttemptSnapshot extends CodexGatedProbeMarkers {
   // Whole seconds; undefined without a previous result or when its time is
   // ahead of the clock.
   readonly previousResultAgeSeconds: number | undefined;
-  readonly cliResolver: CodexCliResolverLabel;
-  readonly cliResolverStage: CodexCliResolverStage;
+  readonly cliResolver: CodexCliResolverLabel | 'not_reached';
+  readonly cliResolverStage: CodexCliResolverStage | 'not_reached';
   readonly cwdLabel: CodexProbeCwdLabel;
 }
 
@@ -94,8 +94,8 @@ export function createCodexProbeAttemptRecorder(
   let outcome: CodexProbeOutcome = 'never_run';
   let childCleanup: CodexChildCleanup = 'not_started';
   let started = false;
-  let cliResolver: CodexCliResolverLabel = 'not_found';
-  let cliResolverStage: CodexCliResolverStage = 'nvm_not_found';
+  let cliResolver: CodexCliResolverLabel | 'not_reached' = 'not_reached';
+  let cliResolverStage: CodexCliResolverStage | 'not_reached' = 'not_reached';
   let cwdLabel: CodexProbeCwdLabel = 'unset';
   // When the latest attempt reached its final succeeded/failed outcome.
   let finishedAtMs: number | undefined;
@@ -121,8 +121,8 @@ export function createCodexProbeAttemptRecorder(
       outcome = 'in_progress';
       childCleanup = 'not_started';
       started = false;
-      cliResolver = 'not_found';
-      cliResolverStage = 'nvm_not_found';
+      cliResolver = 'not_reached';
+      cliResolverStage = 'not_reached';
       cwdLabel = 'unset';
       finishedAtMs = undefined;
       const latest = (): boolean => own === generation;
