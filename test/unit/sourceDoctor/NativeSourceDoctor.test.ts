@@ -34,6 +34,7 @@ suite('Native Source Doctor — report builder', () => {
         configuredProbeEnabled: false,
         effectiveProbeEnabled: false,
         effectiveScope: 'workspace',
+        codexValuePublished: false,
         attempt: neverRun(),
       },
     });
@@ -61,7 +62,7 @@ suite('Native Source Doctor — host report builder', () => {
     remoteName: () => undefined,
     inspectClaudeSnapshotScope: () => undefined,
     inspectCodexProbeScope: () => undefined,
-    codexProbeState: () => ({ attempt: neverRun() }),
+    codexProbeState: () => ({ attempt: neverRun(), valuePublished: false }),
     now: () => new Date('2026-09-03T12:00:00.000Z'),
     homedir: () => '/home/private-user',
     join: (...parts: string[]) => parts.join('/'),

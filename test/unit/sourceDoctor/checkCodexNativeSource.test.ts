@@ -62,6 +62,7 @@ function input(
     configuredProbeEnabled: false,
     effectiveProbeEnabled: false,
     effectiveScope: 'user',
+    codexValuePublished: false,
     attempt: attempt(),
     ...overrides,
   };
@@ -438,12 +439,19 @@ function factOf(finding: NativeSourceDoctorFinding, name: string): unknown {
 
 function assertAttemptFacts(
   finding: NativeSourceDoctorFinding,
-  expected: { outcome: string; previous: string; age: number | 'unknown'; held: boolean },
+  expected: {
+    outcome: string;
+    previous: string;
+    age: number | 'unknown';
+    published: boolean;
+    retained: boolean;
+  },
 ): void {
   assert.equal(factOf(finding, 'attempt outcome'), expected.outcome);
   assert.equal(factOf(finding, 'previous completed result'), expected.previous);
   assert.equal(factOf(finding, 'previous completed age (s)'), expected.age);
-  assert.equal(factOf(finding, 'value held'), expected.held);
+  assert.equal(factOf(finding, 'value published for display'), expected.published);
+  assert.equal(factOf(finding, 'value retained internally'), expected.retained);
   assert.ok(factOf(finding, 'child cleanup') !== undefined, 'child cleanup fact');
 }
 
@@ -576,7 +584,8 @@ const FACT_RULES: Readonly<Record<string, FactRule>> = {
   'child cleanup': closedLabels(CLEANUPS),
   'previous completed result': closedLabels(PREVIOUS_RESULTS),
   'previous completed age (s)': { kind: 'seconds' },
-  'value held': BOOLEAN,
+  'value published for display': BOOLEAN,
+  'value retained internally': BOOLEAN,
   'last step': closedLabels(RETENTION_STEPS),
   'last reason': { kind: 'label', labels: [...COCKPIT_FIELD_REASONS, 'none'] },
   'freshness tier': closedLabels(FRESHNESS_TIERS),
@@ -613,6 +622,7 @@ suite('Native Source Doctor — Codex probe outcome apart from its stage', () =>
       input({
         ...ENABLED,
         retention: retention(),
+        codexValuePublished: true,
         attempt: attempt({
           outcome: 'in_progress',
           stage: 'initialize_sent',
@@ -627,7 +637,8 @@ suite('Native Source Doctor — Codex probe outcome apart from its stage', () =>
       outcome: 'in_progress',
       previous: 'succeeded',
       age: 75,
-      held: true,
+      published: true,
+      retained: true,
     });
   });
 
@@ -679,7 +690,8 @@ suite('Native Source Doctor — Codex probe outcome apart from its stage', () =>
         outcome: 'cancelled',
         previous: 'succeeded',
         age: 75,
-        held: false,
+        published: false,
+        retained: false,
       });
     });
   }
@@ -700,7 +712,13 @@ suite('Native Source Doctor — Codex probe outcome apart from its stage', () =>
       assert.deepEqual(ruleIds(report), ['doctor_codex_probe_disabled']);
       const disabled = findingOf(report, 'doctor_codex_probe_disabled');
       assert.equal(disabled.severity, 'info');
-      assertAttemptFacts(disabled, { outcome, previous: 'succeeded', age: 75, held: false });
+      assertAttemptFacts(disabled, {
+        outcome,
+        previous: 'succeeded',
+        age: 75,
+        published: false,
+        retained: false,
+      });
     }
   });
 
@@ -720,7 +738,8 @@ suite('Native Source Doctor — Codex probe outcome apart from its stage', () =>
       outcome: 'cancelled',
       previous: 'succeeded',
       age: 75,
-      held: false,
+      published: false,
+      retained: false,
     });
   });
 
@@ -867,7 +886,8 @@ suite('Native Source Doctor — Codex probe outcome apart from its stage', () =>
     }
     assert.notEqual(closedFactViolation('window used', 'weekly-limit'), undefined);
     assert.notEqual(closedFactViolation('effective scope', 'workspacefolder'), undefined);
-    assert.notEqual(closedFactViolation('value held', 'true'), undefined);
+    assert.notEqual(closedFactViolation('value published for display', 'true'), undefined);
+    assert.notEqual(closedFactViolation('value retained internally', 'false'), undefined);
     assert.notEqual(closedFactViolation('stdout chunks', -1), undefined);
     assert.notEqual(closedFactViolation('stdout chunks', 1.5), undefined);
     assert.notEqual(closedFactViolation('previous completed age (s)', 75.4), undefined);
@@ -932,6 +952,74 @@ suite('Native Source Doctor — Codex probe outcome apart from its stage', () =>
         }
       }
     }
+  });
+
+  test('DR-14 a retained value that is not published is never described as shown', () => {
+    const degraded = retention({
+      lastStepRuleId: 'codex_retention_retained_degraded',
+      lastAppliedReason: 'codex_probe_timeout',
+      freshnessTier: 'retained',
+    });
+    for (const [held, ruleId] of [
+      [HELD_STALE, 'doctor_codex_probe_stale'],
+      [degraded, 'doctor_codex_probe_degraded'],
+      [retention(), 'doctor_codex_last_known_value'],
+    ] as const) {
+      const shown = findingOf(
+        checkCodexNativeSource(input({ ...ENABLED, retention: held, codexValuePublished: true })),
+        ruleId,
+      );
+      const kept = findingOf(
+        checkCodexNativeSource(input({ ...ENABLED, retention: held, codexValuePublished: false })),
+        ruleId,
+      );
+      assert.equal(kept.severity, shown.severity, ruleId);
+      assert.doesNotMatch(kept.message, /showing|has a sanitized Codex value/, ruleId);
+      assert.match(kept.message, /cockpit cards and status bar carry no Codex value/, ruleId);
+      assert.match(kept.message, /keeps a sanitized last-known Codex value internally/, ruleId);
+    }
+    for (const held of [HELD_STALE, degraded]) {
+      const report = checkCodexNativeSource(
+        input({ ...ENABLED, retention: held, codexValuePublished: true }),
+      );
+      assert.match(JSON.stringify(report), /is showing a sanitized last-known Codex value/);
+    }
+  });
+
+  test('DR-15 the value facts are published for display and retained internally, never held or visible', () => {
+    const inputs: CodexNativeSourceDoctorInput[] = [
+      input({ ...ENABLED, retention: retention(), codexValuePublished: true }),
+      input({ ...ENABLED, retention: WINDOW_RESET }),
+      input({ ...ENABLED }),
+      input({ retention: retention(), codexValuePublished: true }),
+      input({ visible: false, retention: retention(), codexValuePublished: true }),
+    ];
+    for (const candidate of inputs) {
+      for (const finding of checkCodexNativeSource(candidate).findings) {
+        const names = (finding.facts ?? []).map((fact) => fact.name);
+        assert.ok(!names.includes('value held'), finding.ruleId);
+        assert.deepEqual(
+          names.filter((name) => /visible|held/.test(name)),
+          [],
+          finding.ruleId,
+        );
+        if (names.includes('attempt outcome')) {
+          assert.ok(names.includes('value published for display'), finding.ruleId);
+          assert.ok(names.includes('value retained internally'), finding.ruleId);
+        }
+      }
+    }
+    const reset = findingOf(
+      checkCodexNativeSource(input({ ...ENABLED, retention: WINDOW_RESET })),
+      'doctor_codex_probe_stage',
+    );
+    assert.equal(factOf(reset, 'value published for display'), false);
+    assert.equal(factOf(reset, 'value retained internally'), true);
+    const noLoop = findingOf(
+      checkCodexNativeSource(input({ ...ENABLED })),
+      'doctor_codex_probe_stage',
+    );
+    assert.equal(factOf(noLoop, 'value retained internally'), false, 'no loop retains nothing');
   });
 
   test('DR-10 an attempt cancelled before resolution completed reports both resolver facts as not_reached', () => {

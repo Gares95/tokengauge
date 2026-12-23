@@ -30,6 +30,7 @@ import type {
 } from '../../../src/cockpit/CodexProbeRetentionGate';
 import {
   buildGaugeCardViewModels,
+  cardsCarryCodexValue,
   type GaugeCardViewModel,
 } from '../../../src/cockpit/GaugeCardViewModel';
 import * as loopModule from '../../../src/cockpit/NativeStatusRefreshLoop';
@@ -189,6 +190,7 @@ function doctorFindings(
   settings: Settings,
   runtime: CockpitRuntime | undefined,
   attempt: CodexProbeAttemptSnapshot,
+  cards: readonly GaugeCardViewModel[],
 ): readonly NativeSourceDoctorFinding[] {
   const effective = codexProbeVisibleForCockpit(settings.probe, VISIBILITY);
   return checkCodexNativeSource({
@@ -198,6 +200,7 @@ function doctorFindings(
     effectiveScope: 'user',
     loop: runtime?.loop.diagnosticsSnapshot(),
     retention: runtime?.codexRetention.diagnosticsSnapshot(),
+    codexValuePublished: cardsCarryCodexValue(cards),
     attempt,
   }).findings;
 }
@@ -251,7 +254,7 @@ function startSequence(plan: GuardPlan): Sequence {
           : built.at(-1)?.find((candidate) => candidate.scope.agent === 'codex'),
       retention: runtime?.codexRetention.diagnosticsSnapshot(),
       attempt,
-      doctor: doctorFindings(settings, runtime, attempt),
+      doctor: doctorFindings(settings, runtime, attempt, cards),
     });
   };
 
@@ -797,7 +800,8 @@ suite('Cockpit runtime — held Codex freshness through real fake processes', ()
       ['doctor_codex_probe_disabled info'],
     );
     const disabled = last.doctor[0];
-    assert.equal(factValue(disabled, 'value held'), false);
+    assert.equal(factValue(disabled, 'value published for display'), false);
+    assert.equal(factValue(disabled, 'value retained internally'), false);
     assert.equal(factValue(disabled, 'attempt outcome'), 'cancelled');
     assert.equal(factValue(disabled, 'previous completed result'), 'succeeded');
     assert.equal(factValue(disabled, 'child cleanup'), 'confirmed');

@@ -19,6 +19,9 @@ export interface CodexNativeSourceDoctorInput {
   readonly effectiveScope: NativeSourceDoctorSettingsScope;
   readonly loop?: CockpitLoopDiagnosticsSnapshot;
   readonly retention?: CodexProbeRetentionDiagnosticsSnapshot;
+  // Whether the cards last published to the cockpit view and the status bar
+  // carry a Codex value.
+  readonly codexValuePublished: boolean;
   // The same attempt record Cockpit Diagnostics renders.
   readonly attempt: CodexProbeAttemptSnapshot;
 }
@@ -76,23 +79,29 @@ function stageSeverity(attempt: CodexProbeAttemptSnapshot): NativeSourceDoctorFi
   }
 }
 
-// `value held` is false whenever the probe is off or the card hidden: an
+// Both value facts are false whenever the probe is off or the card hidden: an
 // earlier success never implies a value after consent is withdrawn.
 function attemptFacts(
   attempt: CodexProbeAttemptSnapshot,
-  valueHeld: boolean,
+  published: boolean,
+  retained: boolean,
 ): NativeSourceDoctorFact[] {
   return [
     { name: 'attempt outcome', value: attempt.outcome },
     { name: 'child cleanup', value: attempt.childCleanup },
     { name: 'previous completed result', value: attempt.previousResult },
     { name: 'previous completed age (s)', value: attempt.previousResultAgeSeconds ?? 'unknown' },
-    { name: 'value held', value: valueHeld },
+    { name: 'value published for display', value: published },
+    { name: 'value retained internally', value: retained },
   ];
 }
 
+const RETAINED_NOT_PUBLISHED =
+  'TokenGauge keeps a sanitized last-known Codex value internally, but the cockpit cards and status bar carry no Codex value right now.';
+
 function retentionFinding(
   retention: CodexProbeRetentionDiagnosticsSnapshot | undefined,
+  published: boolean,
 ): NativeSourceDoctorFinding {
   if (retention === undefined) {
     return {
@@ -148,20 +157,22 @@ function retentionFinding(
         ruleId: 'doctor_codex_probe_stale',
         severity: 'warning',
         title: 'Codex value is retained but stale',
-        message:
-          'TokenGauge is showing a sanitized last-known Codex value because no current supported value is available inside the freshness window.',
+        message: published
+          ? 'TokenGauge is showing a sanitized last-known Codex value because no current supported value is available inside the freshness window.'
+          : RETAINED_NOT_PUBLISHED,
         action: codexFailureAction(retention.lastAppliedReason),
         facts,
       };
     }
     if (degradedByReason || degradedByFreshness) {
+      const label = codexFailureLabel(retention.lastAppliedReason);
       return {
         ruleId: 'doctor_codex_probe_degraded',
         severity: 'warning',
         title: 'Codex value is retained after a degraded probe',
-        message: `TokenGauge is showing a sanitized last-known Codex value because the current probe ended in a closed ${codexFailureLabel(
-          retention.lastAppliedReason,
-        )} state.`,
+        message: published
+          ? `TokenGauge is showing a sanitized last-known Codex value because the current probe ended in a closed ${label} state.`
+          : RETAINED_NOT_PUBLISHED,
         action: codexFailureAction(retention.lastAppliedReason),
         facts,
       };
@@ -170,7 +181,9 @@ function retentionFinding(
       ruleId: 'doctor_codex_last_known_value',
       severity: 'ok',
       title: 'Codex has a current recognized window state',
-      message: 'TokenGauge has a sanitized Codex value from a valid app-server response.',
+      message: published
+        ? 'TokenGauge has a sanitized Codex value from a valid app-server response.'
+        : RETAINED_NOT_PUBLISHED,
       facts,
     };
   }
@@ -205,7 +218,7 @@ export function checkCodexNativeSource(
           action: 'Use Configure Cockpit to show the Codex card before diagnosing Codex setup.',
           facts: [
             { name: 'configured probe setting', value: input.configuredProbeEnabled },
-            ...attemptFacts(input.attempt, false),
+            ...attemptFacts(input.attempt, false, false),
           ],
         },
       ],
@@ -225,7 +238,7 @@ export function checkCodexNativeSource(
       facts: [
         { name: 'configured probe setting', value: input.configuredProbeEnabled },
         { name: 'effective scope', value: input.effectiveScope },
-        ...attemptFacts(input.attempt, false),
+        ...attemptFacts(input.attempt, false, false),
       ],
     });
     return { provider: 'codex', displayName: 'Codex', visible: true, findings };
@@ -258,9 +271,13 @@ export function checkCodexNativeSource(
       { name: 'child exit', value: attempt.exitBucket },
       { name: 'cli resolver', value: attempt.cliResolver },
       { name: 'cli resolver stage', value: attempt.cliResolverStage },
-      ...attemptFacts(attempt, input.retention?.hasLastKnownValid ?? false),
+      ...attemptFacts(
+        attempt,
+        input.codexValuePublished,
+        input.retention?.hasLastKnownValid ?? false,
+      ),
     ],
   });
-  findings.push(retentionFinding(input.retention));
+  findings.push(retentionFinding(input.retention, input.codexValuePublished));
   return { provider: 'codex', displayName: 'Codex', visible: true, findings };
 }

@@ -19,6 +19,7 @@ import { createCockpitLoopLifecycle } from './cockpit/CockpitLoopLifecycle';
 import type { CockpitRuntime } from './cockpit/CockpitRuntime';
 import {
   buildGaugeCardViewModels,
+  cardsCarryCodexValue,
   type GaugeCardViewModel,
   markCardsTemporarilyUnavailable,
 } from './cockpit/GaugeCardViewModel';
@@ -155,8 +156,13 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
     | { readonly cards: readonly GaugeCardViewModel[]; readonly claudeSnapshotPath: unknown }
     | undefined;
 
+  // Every card set reaches the view and the status bar through
+  // postCockpitCards, so this follows what is published, never retention.
+  let codexValuePublished = false;
+
   function postCockpitCards(cards: GaugeCardViewModel[], claudeSnapshotPath: unknown): void {
     lastPostedCards = { cards, claudeSnapshotPath };
+    codexValuePublished = cardsCarryCodexValue(cards);
     cockpitProvider?.setLatestViewModels(cards);
     // The status bar mirrors the native cockpit cards (Claude
     // session gauge + risk color) and focuses the cockpit on click — never
@@ -460,6 +466,9 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
       // raw value, a path, an account, or a session id.
       const codexProbeScope = codexProbeScopeOf();
       const codexAttempt = codexProbeAttempts.snapshot();
+      const { codexRetentionDiagnosticsLines } = await import(
+        './cockpit/CodexProbeRetentionGate.js'
+      );
       diagnostics.record({
         ruleId: 'cockpit-diagnostics',
         status: loopSnap?.lastRefreshRuleId ?? 'cockpit-refresh-pending',
@@ -483,7 +492,8 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
           codexProbeCwd: codexAttempt.cwdLabel,
           codexCliResolver: codexAttempt.cliResolver,
           codexCliResolverStage: codexAttempt.cliResolverStage,
-          codexHasLastKnownValid: codexSnap?.hasLastKnownValid ?? false,
+          codexValueRetainedInternally: codexSnap?.hasLastKnownValid ?? false,
+          codexValuePublished,
           codexRetentionStep: codexSnap?.lastStepRuleId ?? 'codex_retention_idle',
           codexRetentionReason: codexSnap?.lastAppliedReason ?? 'none',
           // The Codex freshness clarity block. Bucketed
@@ -516,11 +526,7 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
         `- codex probe env: HOME=${process.env.HOME !== undefined} XDG_RUNTIME_DIR=${process.env.XDG_RUNTIME_DIR !== undefined} LANG=${process.env.LANG !== undefined} SHELL=${process.env.SHELL !== undefined} PATH=${(process.env.PATH ?? '').length > 0}`,
         `- cockpit view resolved: ${viewSnap?.resolved ?? false}`,
         `- cockpit view visible: ${viewSnap?.visible ?? false}`,
-        // Codex retention gate — rule-id/boolean only.
-        `- codex retention probe enabled: ${codexSnap?.probeEnabled ?? false}`,
-        `- codex last-known value held: ${codexSnap?.hasLastKnownValid ?? false}`,
-        `- codex retention last step: ${codexSnap?.lastStepRuleId ?? 'codex_retention_idle'}`,
-        `- codex retention last reason: ${codexSnap?.lastAppliedReason ?? 'none'}`,
+        ...codexRetentionDiagnosticsLines(codexSnap, codexValuePublished),
         // Codex freshness clarity — decide a card-vs-
         // inline-statusline mismatch (probe lag / retained / stale / wrong window /
         // rejected-lower) WITHOUT scraping. Bucketed age / closed enums / booleans.
@@ -693,6 +699,7 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
             codexProbeState: () => ({
               loop: cockpitLifecycle.current()?.loop.diagnosticsSnapshot(),
               retention: cockpitLifecycle.current()?.codexRetention.diagnosticsSnapshot(),
+              valuePublished: codexValuePublished,
               attempt: codexProbeAttempts.snapshot(),
             }),
             now: () => new Date(),

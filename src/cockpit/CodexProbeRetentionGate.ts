@@ -136,6 +136,22 @@ export interface CodexProbeRetentionDiagnosticsSnapshot {
   readonly reducerRejectedLower: boolean;
 }
 
+// Closed labels and booleans only. Retained is what the gate holds; published
+// is whether the cards last handed to the cockpit view and the status bar carry
+// a Codex value.
+export function codexRetentionDiagnosticsLines(
+  snapshot: CodexProbeRetentionDiagnosticsSnapshot | undefined,
+  valuePublished: boolean,
+): string[] {
+  return [
+    `- codex retention probe enabled: ${snapshot?.probeEnabled ?? false}`,
+    `- codex value retained internally: ${snapshot?.hasLastKnownValid ?? false}`,
+    `- codex value published for display: ${valuePublished}`,
+    `- codex retention last step: ${snapshot?.lastStepRuleId ?? 'codex_retention_idle'}`,
+    `- codex retention last reason: ${snapshot?.lastAppliedReason ?? 'none'}`,
+  ];
+}
+
 // The freshness tier of the held Codex sample. `fresh`
 // == a recent app-server probe within the sample-age bound; `stale` == a held
 // value past the bound (kept, but no longer current); `retained` == held + degraded

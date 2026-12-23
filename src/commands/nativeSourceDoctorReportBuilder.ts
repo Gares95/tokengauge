@@ -35,6 +35,7 @@ export interface NativeSourceDoctorConfigSnapshot {
 export interface NativeSourceDoctorCodexState {
   readonly loop?: CockpitLoopDiagnosticsSnapshot;
   readonly retention?: CodexProbeRetentionDiagnosticsSnapshot;
+  readonly valuePublished: boolean;
   readonly attempt: CodexProbeAttemptSnapshot;
 }
 
@@ -125,6 +126,7 @@ export async function buildNativeSourceDoctorReportFromHost(
       effectiveScope: codexProbeScope,
       loop: codexState.loop,
       retention: codexState.retention,
+      codexValuePublished: codexState.valuePublished,
       attempt: codexState.attempt,
     },
   });

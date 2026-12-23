@@ -22,6 +22,7 @@ import * as passModule from '../../../src/cockpit/CockpitStabilizationPass';
 import * as retentionModule from '../../../src/cockpit/CodexProbeRetentionGate';
 import {
   buildGaugeCardViewModels,
+  cardsCarryCodexValue,
   type GaugeCardViewModel,
   primaryLimitWindow,
 } from '../../../src/cockpit/GaugeCardViewModel';
@@ -981,6 +982,114 @@ suite('Cockpit runtime — a window reset never hides a last-known Codex value',
   });
 });
 
+// As extension.ts derives it: the published cards alone decide whether a Codex
+// value is published for display; retention only says what the gate holds.
+function valueFacts(tick: CodexTick) {
+  const published = cardsCarryCodexValue(tick.cards);
+  const report = checkCodexNativeSource({
+    visible: true,
+    configuredProbeEnabled: true,
+    effectiveProbeEnabled: true,
+    effectiveScope: 'user',
+    retention: tick.diag,
+    codexValuePublished: published,
+    attempt: createCodexProbeAttemptRecorder({ now: () => new Date(NOW_MS) }).snapshot(),
+  });
+  const stage = report.findings.find((finding) => finding.ruleId === 'doctor_codex_probe_stage');
+  const fact = (name: string): unknown => stage?.facts?.find((entry) => entry.name === name)?.value;
+  return {
+    published,
+    doctor: [fact('value published for display'), fact('value retained internally')],
+    retention: report.findings.at(-1),
+    lines: retentionModule.codexRetentionDiagnosticsLines(tick.diag, published),
+  };
+}
+
+suite('Cockpit runtime — a retained Codex value apart from a published one', () => {
+  teardown(() => {
+    for (const runtime of runtimes.splice(0)) runtime.dispose();
+    for (const restore of restorers.splice(0).reverse()) restore();
+  });
+
+  test('V-1 every held window expired: retained internally, not published, and no value is shown', async () => {
+    const session = { used: 60, resetMs: NOW_MS + 30 * SECOND };
+    const weekly = { used: 30, resetMs: NOW_MS + 40 * SECOND };
+    const pipeline = codexPipeline([(t) => [codexWindows(t, session, weekly)]], NOW_MS);
+    const fresh = await pipeline.tick(NOW_MS);
+    assert.equal(cardsCarryCodexValue(fresh.cards), true, 'the fresh value is published');
+    const expired = await pipeline.tick(NOW_MS + 45 * SECOND);
+    assert.equal(pipeline.probes(), 1, 'the expiry tick ran no probe');
+    assert.equal(expired.card.session.usedPct, undefined);
+    assert.equal(expired.card.weekly.usedPct, undefined);
+    assert.equal(expired.diag.hasLastKnownValid, true);
+    assert.equal(expired.diag.lastAppliedReason, 'native_window_reset_pending');
+    const facts = valueFacts(expired);
+    assert.equal(facts.published, false);
+    assert.deepEqual(facts.doctor, [false, true]);
+    assert.equal(facts.retention?.ruleId, 'doctor_codex_probe_stale');
+    assert.match(facts.retention?.message ?? '', /no Codex value is shown/);
+    assert.ok(facts.lines.includes('- codex value published for display: false'), 'published line');
+    assert.ok(facts.lines.includes('- codex value retained internally: true'), 'retained line');
+    assert.deepEqual(
+      facts.lines.filter((line) => /visible|held/.test(line.split(':')[0] ?? '')),
+      [],
+      'no line label calls this value held or visible',
+    );
+  });
+
+  test('V-2 one window expired and the other still shown: published and retained, and shown', async () => {
+    const pipeline = weeklyResetDuringFailure();
+    await pipeline.tick(NOW_MS);
+    const tick = await pipeline.tick(NOW_MS + 60 * SECOND);
+    assert.equal(tick.card.session.usedPct, 60);
+    assert.equal(tick.card.weekly.usedPct, undefined);
+    const facts = valueFacts(tick);
+    assert.equal(facts.published, true);
+    assert.deepEqual(facts.doctor, [true, true]);
+    assert.match(facts.retention?.message ?? '', /is showing a sanitized last-known Codex value/);
+  });
+
+  test('V-3 a held fresh value is published and retained', async () => {
+    const pipeline = codexPipeline([(t) => [codexWindows(t, SESSION_60, WEEKLY_30)]], NOW_MS);
+    await pipeline.tick(NOW_MS);
+    const tick = await pipeline.tick(NOW_MS + 45 * SECOND);
+    assert.equal(tick.diag.lastStepRuleId, 'codex_retention_held_fresh');
+    const facts = valueFacts(tick);
+    assert.equal(facts.published, true);
+    assert.deepEqual(facts.doctor, [true, true]);
+    assert.equal(facts.retention?.ruleId, 'doctor_codex_last_known_value');
+    assert.match(facts.retention?.message ?? '', /has a sanitized Codex value/);
+  });
+
+  test('V-9 cards carry a Codex value only when a Codex gauge has one', () => {
+    const cards = (
+      candidates: readonly SourceCandidate[],
+      agents: readonly ('claude-code' | 'codex')[] = ['claude-code', 'codex'],
+    ): GaugeCardViewModel[] =>
+      buildGaugeCardViewModels({
+        candidates,
+        configuredAgents: agents,
+        now: () => new Date(NOW_MS),
+      });
+    assert.equal(cardsCarryCodexValue(cards([codexReply(NOW_MS, 40)])), true, 'session');
+    assert.equal(cardsCarryCodexValue(cards([codexReply(NOW_MS, undefined, 30)])), true, 'weekly');
+    for (const reason of [
+      'codex_probe_pending',
+      'codex_probe_disabled',
+      'codex_native_status_unavailable',
+    ] as const) {
+      assert.equal(cardsCarryCodexValue(cards([codexFailure(reason, NOW_MS)])), false, reason);
+    }
+    assert.equal(cardsCarryCodexValue(cards([claudeStatusline(NOW_MS)])), false, 'Claude only');
+    assert.equal(
+      cardsCarryCodexValue(cards([claudeStatusline(NOW_MS)], ['claude-code'])),
+      false,
+      'no Codex card',
+    );
+    assert.equal(cardsCarryCodexValue([]), false, 'no cards');
+  });
+});
+
 const RATE_LIMITS_LINE = 'method account/rateLimits/read';
 const WAIT_STEP_MS = 25;
 const WAIT_BOUND_MS = 5_000;
@@ -1122,6 +1231,9 @@ suite('Cockpit runtime — Codex probe attempt diagnostics', () => {
     // Both surfaces are built from the same attempt and retention snapshots.
     const attempt = recorder.snapshot();
     const retention = pipeline.runtime.codexRetention.diagnosticsSnapshot();
+    const published = cardsCarryCodexValue(pipeline.posts.at(-1) ?? []);
+    const lines = retentionModule.codexRetentionDiagnosticsLines(retention, published);
+    const retentionLines = lines.join('\n');
     const cockpit = codexProbeDiagnosticsLines(attempt).join('\n');
     const doctor = renderNativeSourceDoctorReport({
       generatedAtMs: NOW_MS,
@@ -1134,6 +1246,7 @@ suite('Cockpit runtime — Codex probe attempt diagnostics', () => {
           effectiveScope: 'user',
           loop: pipeline.runtime.loop.diagnosticsSnapshot(),
           retention,
+          codexValuePublished: published,
           attempt,
         }),
       ],
@@ -1145,8 +1258,18 @@ suite('Cockpit runtime — Codex probe attempt diagnostics', () => {
     assert.equal(doctor.includes('spawn_attempted'), false, doctor);
     assert.match(cockpit, /^- codex probe previous completed result: succeeded$/m);
     assert.match(doctor, /^ {2}- previous completed result: succeeded$/m);
-    // Cockpit Diagnostics shows the retention gate's held flag; the Doctor's fact agrees.
-    assert.match(doctor, new RegExp(`^ {2}- value held: ${retention.hasLastKnownValid}$`, 'm'));
+    // Cockpit Diagnostics and the Doctor agree on what is retained and what is published.
+    const retained = retention.hasLastKnownValid;
+    assert.match(
+      retentionLines,
+      new RegExp(`^- codex value retained internally: ${retained}$`, 'm'),
+    );
+    assert.match(doctor, new RegExp(`^ {2}- value retained internally: ${retained}$`, 'm'));
+    assert.match(
+      retentionLines,
+      new RegExp(`^- codex value published for display: ${published}$`, 'm'),
+    );
+    assert.match(doctor, new RegExp(`^ {2}- value published for display: ${published}$`, 'm'));
   });
 
   test('D-2 an abort before the child started reads idle, cancelled, cleanup not started', async function () {
