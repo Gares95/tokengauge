@@ -881,6 +881,59 @@ suite('Native Source Doctor — Codex probe outcome apart from its stage', () =>
     }
   });
 
+  test('DR-11 no current cockpit loop: retention not started describes the current loop and carries nothing over', () => {
+    const report = checkCodexNativeSource(input({ ...ENABLED, attempt: attempt() }));
+    const finding = findingOf(report, 'doctor_codex_probe_not_started');
+    assert.equal(finding.severity, 'info');
+    assert.match(finding.title, /current/i);
+    assert.match(finding.message, /no cockpit loop is running right now/);
+    assert.match(finding.message, /before the cockpit first starts/);
+    assert.match(finding.message, /restarts after a settings change/);
+    assert.match(finding.message, /after a failed setup until the cockpit is opened or refreshed/);
+    assert.match(finding.message, /earlier cockpit loop are not carried over/);
+  });
+
+  test('DR-12 no valid value yet is scoped to the current cockpit loop', () => {
+    const report = checkCodexNativeSource(
+      input({
+        ...ENABLED,
+        retention: retention({
+          hasLastKnownValid: false,
+          lastStepRuleId: 'codex_retention_idle',
+          freshnessTier: 'none',
+          windowUsed: 'none',
+        }),
+        attempt: attempt(),
+      }),
+    );
+    const finding = findingOf(report, 'doctor_codex_no_last_known_value');
+    assert.equal(finding.severity, 'warning');
+    assert.match(finding.message, /since the current cockpit loop started/);
+  });
+
+  test('DR-13 no Codex finding speaks of the extension-host session', () => {
+    const noValue = retention({
+      hasLastKnownValid: false,
+      lastStepRuleId: 'codex_retention_idle',
+      freshnessTier: 'none',
+      windowUsed: 'none',
+    });
+    const outcomes = ['never_run', 'in_progress', 'succeeded', 'failed', 'cancelled'] as const;
+    for (const held of [undefined, retention(), HELD_STALE, WINDOW_RESET, noValue]) {
+      for (const outcome of outcomes) {
+        for (const visible of [true, false]) {
+          const report = checkCodexNativeSource(
+            input({ ...ENABLED, visible, retention: held, attempt: attempt({ outcome }) }),
+          );
+          for (const finding of report.findings) {
+            const text = `${finding.title} ${finding.message}`;
+            assert.ok(!/extension-host session|in this session/i.test(text), text);
+          }
+        }
+      }
+    }
+  });
+
   test('DR-10 an attempt cancelled before resolution completed reports both resolver facts as not_reached', () => {
     const report = checkCodexNativeSource(
       input({

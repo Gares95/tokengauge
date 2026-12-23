@@ -114,6 +114,21 @@ suite('Native Source Doctor — host report builder', () => {
     }
   });
 
+  test('With no current cockpit loop the Codex retention finding describes that loop, not the session', async () => {
+    const { buildNativeSourceDoctorReportFromHost } = await import(
+      '../../../src/commands/nativeSourceDoctorReportBuilder.js'
+    );
+    const report = await buildNativeSourceDoctorReportFromHost(baseDeps());
+    const codex = report.providers.find((provider) => provider.provider === 'codex');
+    const finding = codex?.findings.find(
+      (candidate) => candidate.ruleId === 'doctor_codex_probe_not_started',
+    );
+    assert.ok(finding !== undefined, 'no doctor_codex_probe_not_started finding');
+    assert.equal(finding.severity, 'info');
+    assert.match(finding.message, /no cockpit loop is running right now/);
+    assert.equal(/extension-host session|in this session/i.test(JSON.stringify(report)), false);
+  });
+
   test('Combines remote host label with sanitized effective scopes', async () => {
     const { buildNativeSourceDoctorReportFromHost } = await import(
       '../../../src/commands/nativeSourceDoctorReportBuilder.js'

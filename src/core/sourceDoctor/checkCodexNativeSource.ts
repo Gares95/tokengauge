@@ -98,9 +98,9 @@ function retentionFinding(
     return {
       ruleId: 'doctor_codex_probe_not_started',
       severity: 'info',
-      title: 'No Codex retention snapshot is available yet',
+      title: 'No current Codex retention state is available',
       message:
-        'The cockpit loop has not reported a Codex retention state in this extension-host session.',
+        'No Codex retention state is available because no cockpit loop is running right now: before the cockpit first starts, while it restarts after a settings change, or after a failed setup until the cockpit is opened or refreshed again. Values from an earlier cockpit loop are not carried over.',
       action:
         'Open the cockpit or refresh native status after enabling the Codex probe to collect current sanitized state.',
     };
@@ -181,7 +181,7 @@ function retentionFinding(
     severity: severity === 'ok' ? (retention.probeEnabled ? 'warning' : 'info') : severity,
     title: 'Codex has no valid native value yet',
     message:
-      'No valid Codex app-server response has produced a recognized short or weekly window in this session.',
+      'No valid Codex app-server response has produced a recognized short or weekly window since the current cockpit loop started.',
     action: codexFailureAction(retention.lastAppliedReason),
     facts: [...facts, { name: 'recognized window state', value: windowUsed }],
   };
