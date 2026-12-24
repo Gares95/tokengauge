@@ -6,6 +6,21 @@ to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 
 ## [Unreleased]
 
+### Added
+
+- Added `tokenGauge.display.showProvenanceFooter` (default `true`). Set it to
+  `false` to hide the informational "Reported by …" and privacy footer on Claude
+  and Codex cockpit cards. Warnings, stale and error notes, risk and status
+  badges, and setup messages still show; the status bar hover still names the
+  reporting agent; diagnostics and the privacy and accuracy documentation are
+  unchanged.
+
+### Changed
+
+- The cockpit now fits sidebars as narrow as 256px without horizontal scrolling
+  (previously 320px). Card layout, text sizes, and wrapping are unchanged; below
+  256px the view still scrolls horizontally instead of compressing the cards.
+
 ### Fixed
 
 - Claude limit values now age from the statusLine writer's own timestamp instead of from the moment TokenGauge re-read the snapshot, so an idle Claude Code session reads stale after about 5 minutes instead of looking live indefinitely; a new message can restore fresh status when its snapshot supports the displayed values. A writer timestamp that is missing, invalid, or more than 5 seconds ahead of VS Code's clock now shows the last-known value with unknown freshness, a merged multi-session value is never fresher than its oldest sample, a newer snapshot reporting a lower value in the same usage window no longer refreshes the freshness of a higher value TokenGauge keeps, the status bar marks stale values `(last known)` like the card, and, in single-file mode, the Source Doctor applies the same freshness rule and reports which timestamp problem it found.
@@ -15,10 +30,26 @@ to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 - A kept Codex value is no longer shown as fresh after a failed check or after a newer probe reports a lower value in the same usage window; it stays last known until a probe confirms it again.
 - Cockpit Diagnostics and the Source Doctor now report how the last Codex probe ended (succeeded, failed or cancelled) separately from how far it got, so a cancelled probe no longer reads like one stuck while starting.
 - Background Codex probes are now paced by elapsed time, so a change of the system clock neither pauses nor speeds them up. After the computer wakes from sleep, the first background probe may be delayed, depending on the platform, by about the remainder of its 60-second interval.
+- The Claude statusLine writer now prints whole percentages in Claude Code's
+  status line, for example `28% 5h · 14% wk` instead of
+  `28.000000000000004% 5h · 14.000000000000002% wk`. It rounds the same way the
+  cockpit card and status bar do, so all three show the same number. The
+  snapshot still stores each value exactly as Claude Code reported it.
 
 ### Security
 
 - Updated the bundled `zod` dependency from 4.4.3 to 4.6.7 to resolve GHSA-mrhx-c7xc-m3w5, a high-severity advisory in which validating a large array against an array schema without a length constraint can exhaust memory, because zod keeps every validation issue for each failing element. TokenGauge validates no untrusted input with an array schema, so the vulnerable path is not reachable in this extension.
+
+### Migration notes
+
+- Updating the extension does not update a statusLine writer that is already
+  on your machine; Claude Code keeps running your existing copy. To get the
+  percentage fix, run **TokenGauge: Set Up Claude statusLine** again, or replace
+  your local writer with the current copy from
+  [docs/claude-statusline-writer.md](docs/claude-statusline-writer.md).
+- If you use directory mode (`--dir`) or keep the writer at a custom path,
+  replace the writer file by hand instead. Re-running the setup command points
+  `tokenGauge.claude.statuslineSnapshotPath` back at the single snapshot file.
 
 ## [0.0.5] - 2026-09-04
 

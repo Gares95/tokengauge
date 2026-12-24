@@ -217,6 +217,7 @@ requirePhrases(
     'tokenGauge.providers.codex.nativeStatusProbe',
     'tokenGauge.display.cards.claude.visible',
     'tokenGauge.display.cards.codex.visible',
+    'tokenGauge.display.showProvenanceFooter',
     'No cards visible',
     '`· Codex 42% weekly`',
     'Codex shows `off` only when the probe is disabled',
@@ -317,6 +318,20 @@ requirePhrases(
     'an idle Claude Code session reads stale after about 5 minutes',
   ],
   'missing-idle-staleness-guidance',
+);
+
+// missing-writer-update-guidance: the writer runs from a COPY on the user's
+// machine, so an extension update never reaches it. The writer doc must keep
+// telling users how to refresh that copy, including the caveat that re-running
+// the setup command resets the snapshot path to the single-file default.
+requirePhrases(
+  'docs/claude-statusline-writer.md',
+  [
+    'Updating TokenGauge does not update a writer that is already on your machine',
+    'run **TokenGauge: Set Up Claude statusLine** again',
+    'points `tokenGauge.claude.statuslineSnapshotPath` back at the single snapshot file',
+  ],
+  'missing-writer-update-guidance',
 );
 
 {
