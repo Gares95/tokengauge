@@ -42,7 +42,8 @@ is the tested source of the writer body; this guide does not carry a second copy
 of it.
 
 To create the writer by hand on Windows, copy only the writer body from that
-block, from the first `import` line to the final `}`. Then follow the
+block, from the first `import` line
+through the `// TOKENGAUGE_STATUSLINE_WRITER_END` line. Then follow the
 `## PowerShell` section of the same page, which saves what you copied to
 `$HOME\.tokengauge\claude\claude-statusline-writer.mjs`, validates it with
 `node --check $writer`, and prints the absolute path with

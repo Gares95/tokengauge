@@ -199,8 +199,12 @@ function settingNotes(
     );
   }
   if (nonEmptyString(before.shared?.globalValue)) {
+    const unchanged =
+      'Your existing `tokenGauge.claude.statuslineSnapshotPath` value was left unchanged.';
     notes.push(
-      'Your existing `tokenGauge.claude.statuslineSnapshotPath` value was left unchanged.',
+      wroteSetting && after.level === 'global' && after.key === 'perMachine'
+        ? `${unchanged} In this window the per-machine value now takes precedence over it at the User or Remote level; a Workspace or Folder value of either setting still takes precedence over both. To go back to the shared value, clear \`tokenGauge.claude.statuslineSnapshotPathPerMachine\` in this machine's settings. TokenGauge never removes or migrates either value.`
+        : unchanged,
     );
   }
   return notes;

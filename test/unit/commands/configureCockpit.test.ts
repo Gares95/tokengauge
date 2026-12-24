@@ -1,7 +1,6 @@
 // Configure Cockpit opens ONE intentional surface.
 // For the v1 native-plan-limit product the
-// first-run quick pick offers native cockpit setup only: each Claude/Codex
-// option opens its SPECIFIC setting via an id-scoped Settings query.
+// first-run quick pick offers native cockpit setup only.
 //
 // `tokenGauge.configureCockpit` is a READ-ONLY guidance entry point. It shows a
 // SINGLE quick pick FIRST listing essential setup actions; only the chosen
@@ -437,19 +436,20 @@ suite('Configure Cockpit — manual limits removed from first-run and manifest',
   });
 });
 
-// Each Claude/Codex provider setup option opens its SPECIFIC
-// setting via an id-scoped query; "open all settings" stays generic.
 suite('Configure Cockpit — focused setting deep-links', () => {
-  test('Id-scoped queries target the exact setting ids that exist in the manifest', () => {
+  test('Card queries target both Claude snapshot paths and the exact Codex probe setting', () => {
     const { configKeys } = readManifest();
-    const targets = [
-      { query: CLAUDE_SNAPSHOT_SETTING_QUERY, id: 'tokenGauge.claude.statuslineSnapshotPath' },
-      { query: CODEX_PROBE_SETTING_QUERY, id: 'tokenGauge.providers.codex.nativeStatusProbe' },
-    ];
-    for (const { query, id } of targets) {
-      assert.equal(query, `@id:${id}`, `${id} must be opened by an id-scoped query`);
-      assert.ok(configKeys.includes(id), `${id} must exist in the manifest`);
-    }
+    assert.equal(CLAUDE_SNAPSHOT_SETTING_QUERY, 'tokenGauge.claude.statuslineSnapshotPath');
+    assert.deepEqual(
+      configKeys.filter((id) => id.startsWith(CLAUDE_SNAPSHOT_SETTING_QUERY)).sort(),
+      [
+        'tokenGauge.claude.statuslineSnapshotPath',
+        'tokenGauge.claude.statuslineSnapshotPathPerMachine',
+      ],
+    );
+    const probe = 'tokenGauge.providers.codex.nativeStatusProbe';
+    assert.equal(CODEX_PROBE_SETTING_QUERY, `@id:${probe}`);
+    assert.ok(configKeys.includes(probe), `${probe} must exist in the manifest`);
     assert.equal(COCKPIT_SETTINGS_QUERY, 'tokenGauge', '"open all settings" stays generic');
   });
 

@@ -46,10 +46,8 @@ export const CLAUDE_PROVIDER_SETTINGS_QUERY =
 export const CODEX_PROVIDER_SETTINGS_QUERY =
   `${TOKEN_GAUGE_EXTENSION_SETTINGS_FILTER} Codex` as const;
 
-// id-scoped Settings queries for card-specific CTAs. `@id:<settingId>` focuses
-// Settings on that exact setting (read-only — it never sets a value).
-export const CLAUDE_SNAPSHOT_SETTING_QUERY =
-  '@id:tokenGauge.claude.statuslineSnapshotPath' as const;
+// Both snapshot settings share this prefix. An exact @id: search hides the per-machine one.
+export const CLAUDE_SNAPSHOT_SETTING_QUERY = 'tokenGauge.claude.statuslineSnapshotPath' as const;
 export const CODEX_PROBE_SETTING_QUERY =
   '@id:tokenGauge.providers.codex.nativeStatusProbe' as const;
 export const PROVIDER_CARD_VISIBILITY_SETTINGS_QUERY = 'tokenGauge.display.cards' as const;

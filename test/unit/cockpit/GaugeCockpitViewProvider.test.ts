@@ -331,7 +331,7 @@ suite('GaugeCockpitViewProvider', () => {
     assert.equal(calls[0]?.args[0], '@id:tokenGauge.providers.codex.nativeStatusProbe');
   });
 
-  test('Inbound openClaudeSnapshotPathSetting focuses the exact snapshot path setting', () => {
+  test('Inbound openClaudeSnapshotPathSetting searches for both snapshot path settings', () => {
     const calls: Array<{ command: string; args: readonly unknown[] }> = [];
     const { view } = resolveProvider({
       executeCommand: (command, ...args) => {
@@ -345,7 +345,7 @@ suite('GaugeCockpitViewProvider', () => {
     assert.deepEqual(calls, [
       {
         command: 'workbench.action.openSettings',
-        args: ['@id:tokenGauge.claude.statuslineSnapshotPath'],
+        args: ['tokenGauge.claude.statuslineSnapshotPath'],
       },
     ]);
     assert.ok(
@@ -373,7 +373,7 @@ suite('GaugeCockpitViewProvider', () => {
     assert.deepEqual(calls, [
       {
         command: 'workbench.action.openSettings',
-        args: ['@id:tokenGauge.claude.statuslineSnapshotPath'],
+        args: ['tokenGauge.claude.statuslineSnapshotPath'],
       },
     ]);
     assert.equal(infos.length, 1);
@@ -403,7 +403,7 @@ suite('GaugeCockpitViewProvider', () => {
 
     assert.equal(calls.length, 1);
     assert.equal(calls[0]?.command, 'workbench.action.openSettings');
-    assert.equal(calls[0]?.args[0], '@id:tokenGauge.claude.statuslineSnapshotPath');
+    assert.equal(calls[0]?.args[0], 'tokenGauge.claude.statuslineSnapshotPath');
     assert.equal(infos.length, 1);
     assert.match(infos[0] ?? '', /Remote: wsl/);
     assert.match(infos[0] ?? '', /Remote or Workspace settings/);

@@ -604,10 +604,18 @@ for (const file of SETUP_GUIDES) {
     ],
     'missing-guide-truth-markers',
   );
+  // The Windows copy instruction quotes the end marker once. A second marker
+  // or a pasted writer must still fail, including in the same guide.
+  const outsideCopyInstruction =
+    file === 'docs/setup/windows.md'
+      ? content.replace('through the `// TOKENGAUGE_STATUSLINE_WRITER_END` line', '')
+      : content;
+  if (outsideCopyInstruction.toLowerCase().includes('tokengauge_statusline')) {
+    fail('stale-guide-claim', file);
+  }
   forbidPhrases(
     file,
     [
-      'tokengauge_statusline',
       'claude-statusline-writer.example.sh',
       "jq -r '.statusline.command'",
       'cross-platform verified',

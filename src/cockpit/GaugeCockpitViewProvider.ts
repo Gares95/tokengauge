@@ -12,6 +12,7 @@
 import { existsSync, readdirSync } from 'node:fs';
 import * as vscode from 'vscode';
 import {
+  CLAUDE_SNAPSHOT_SETTING_QUERY,
   type CodexProbeScope,
   openCodexProbeSetting,
   PROVIDER_CARD_VISIBILITY_SETTINGS_QUERY,
@@ -351,10 +352,7 @@ export class GaugeCockpitViewProvider implements vscode.WebviewViewProvider {
         if (remoteName.length > 0) {
           this.deps.showInfo?.(remoteSettingsScopeMessage(remoteName));
         }
-        await commandExecutor(
-          'workbench.action.openSettings',
-          '@id:tokenGauge.claude.statuslineSnapshotPath',
-        );
+        await commandExecutor('workbench.action.openSettings', CLAUDE_SNAPSHOT_SETTING_QUERY);
         return;
       }
       case 'openSettings': {
@@ -376,7 +374,7 @@ export class GaugeCockpitViewProvider implements vscode.WebviewViewProvider {
         }
         const query =
           parsed.message.target === 'claudeSnapshotPath'
-            ? '@id:tokenGauge.claude.statuslineSnapshotPath'
+            ? CLAUDE_SNAPSHOT_SETTING_QUERY
             : parsed.message.target === 'providerCards'
               ? PROVIDER_CARD_VISIBILITY_SETTINGS_QUERY
               : EXTENSION_SETTINGS_FILTER;

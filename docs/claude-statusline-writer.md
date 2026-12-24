@@ -334,9 +334,9 @@ path with `node`.
 
 The writer body is the same on every platform, so this page carries it once, in
 the block above. On Windows, copy only the writer body from that block, from the
-first `import` line to the final `}`, not the shell lines around it. Then run
-this in PowerShell to save and verify it, so there is no second copy of the
-writer to drift out of step with the first. Windows PowerShell 5.1
+first `import` line through the `// TOKENGAUGE_STATUSLINE_WRITER_END` line.
+Leave out the surrounding shell commands. Run the following in PowerShell
+to save and verify the writer. Windows PowerShell 5.1
 `Set-Content -Encoding utf8` adds a byte-order mark and CRLF line endings; Node
 accepts both.
 
@@ -344,16 +344,16 @@ accepts both.
 $writer = Join-Path $HOME ".tokengauge\claude\claude-statusline-writer.mjs"
 New-Item -ItemType Directory -Force -Path (Split-Path $writer) | Out-Null
 
-# copy the writer body above first (first import line to final }), then:
+# Copy from the first import through the // TOKENGAUGE_STATUSLINE_WRITER_END line.
 Get-Clipboard | Set-Content -Path $writer -Encoding utf8
 
 node --check $writer
 (Resolve-Path $writer).Path
 ```
 
-If `node --check` reports an error, the clipboard did not capture exactly the
-writer body; copy it again from the first `import` line to the final `}` and
-re-run.
+If `node --check` reports an error, copy the writer body again from the first
+`import` line through the `// TOKENGAUGE_STATUSLINE_WRITER_END` line, including
+the `});` just above it. Run the PowerShell commands again.
 You can also paste the block into the file with any editor, saving as UTF-8.
 
 Use the absolute path printed by `Resolve-Path` in Claude Code's
