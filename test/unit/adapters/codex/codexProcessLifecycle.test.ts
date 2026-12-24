@@ -287,14 +287,29 @@ suite('Codex process lifecycle — guarded Node fakes', () => {
       const closed = await waitFor(() => logLines(started).includes('stdin closed'));
       assert.ok(closed, 'the fake never closed its stdin');
 
+      let writeError = 'none';
+      stdin.once('error', (error: NodeJS.ErrnoException) => {
+        writeError = error.code ?? 'no code';
+      });
       const failed = boundedOnce(stdin, 'error');
       const read = { jsonrpc: '2.0', id: 2, method: 'account/rateLimits/read', params: {} };
       result.exchange.writeLine(read);
-      assert.ok(await failed, 'the write to a closed stdin never failed');
+      const wrote = await failed;
+      // Facts about the controlled fake only, to tell why a write did not fail.
+      const facts = [
+        `fake log: ${logLines(started).join(' | ')}`,
+        `fake exited: ${started.hasExited()} (code ${started.child.exitCode}, signal ${started.child.signalCode})`,
+        `parent stdin: destroyed ${stdin.destroyed}, writable ${stdin.writable}, writableEnded ${stdin.writableEnded}`,
+        `write error: ${writeError}`,
+      ];
+      assert.ok(wrote, `the write to a closed stdin never failed; ${facts.join('; ')}`);
       await new Promise((resolve) => setImmediate(resolve));
       assert.deepEqual(uncaught, []);
     } finally {
       result.kill();
+      // A failed check must not leave the fake running for the next test; the
+      // wait is bounded and never throws, so the original failure stays reported.
+      await fake.waitForChildrenClosed();
     }
     await started.closed;
   });

@@ -221,10 +221,10 @@ suite('Fake Codex spawn: fail-closed harness', () => {
       shell: { path: shell, behaviour: 'empty' },
     });
     // An app-server start leads its own process group exactly where the OS has
-    // them; any other `detached` value is refused.
+    // them; elsewhere only the default is accepted, so `true` is refused.
     const detachedRefused: readonly childProcess.SpawnOptions[] = OWNS_PROCESS_GROUPS
       ? [{ detached: false }, { detached: undefined }]
-      : [{ detached: false }, { detached: true }];
+      : [{ detached: true }];
     const refused: [childProcess.SpawnOptions, RegExp][] = [
       [{ env: { PATH: root, HOME: root, EXTRA: 'x' } }, /env key outside the allowlist: EXTRA/],
       [{ env: { PATH: root, ELECTRON_RUN_AS_NODE: '1' } }, /sets ELECTRON_RUN_AS_NODE/],
