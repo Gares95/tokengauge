@@ -610,8 +610,8 @@ function pidExists(pid: number): boolean {
 }
 
 async function pollUntil(condition: () => boolean, boundMs: number): Promise<boolean> {
-  const deadline = Date.now() + boundMs;
-  while (!condition() && Date.now() < deadline) {
+  const deadline = performance.now() + boundMs;
+  while (!condition() && performance.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   return condition();

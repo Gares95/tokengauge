@@ -1095,8 +1095,8 @@ const WAIT_STEP_MS = 25;
 const WAIT_BOUND_MS = 5_000;
 
 async function waitFor(condition: () => boolean, boundMs = WAIT_BOUND_MS): Promise<boolean> {
-  const deadline = Date.now() + boundMs;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + boundMs;
+  while (performance.now() < deadline) {
     if (condition()) return true;
     await new Promise((resolve) => setTimeout(resolve, WAIT_STEP_MS));
   }

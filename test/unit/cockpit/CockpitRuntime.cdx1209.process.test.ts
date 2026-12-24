@@ -151,8 +151,8 @@ function nextTurn(): Promise<void> {
 }
 
 async function waitFor(condition: () => boolean, boundMs = POLL_BOUND_MS): Promise<boolean> {
-  const deadline = Date.now() + boundMs;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + boundMs;
+  while (performance.now() < deadline) {
     if (condition()) return true;
     await new Promise((resolve) => setTimeout(resolve, POLL_STEP_MS));
   }
