@@ -88,6 +88,7 @@ const SETTINGS_DEFAULTS: readonly { key: string; default: unknown }[] = [
   { key: 'tokenGauge.display.cards.codex.visible', default: true },
   { key: 'tokenGauge.providers.codex.nativeStatusProbe', default: false },
   { key: 'tokenGauge.claude.statuslineSnapshotPath', default: '' },
+  { key: 'tokenGauge.claude.statuslineSnapshotPathPerMachine', default: '' },
 ];
 
 // The privacy-relevant default whose description must document the private

@@ -211,7 +211,10 @@ suite('Configure Cockpit command', () => {
     assert.equal(infos.length, 1);
     assert.equal(infos[0], remoteSettingsScopeMessage('wsl'));
     assert.match(infos[0] ?? '', /Remote or Workspace settings/);
-    assert.match(infos[0] ?? '', /Local User settings may not affect/);
+    assert.match(
+      infos[0] ?? '',
+      /local User settings also apply in this window unless Remote or Workspace settings override them/,
+    );
   });
 
   test('Routing options route only to existing tokenGauge commands — never a value write', async () => {

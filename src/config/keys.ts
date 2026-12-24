@@ -24,6 +24,10 @@ export const TOKENGAUGE_KEYS = [
   // statuslineSnapshotPath (default '') is the exact native-snapshot file path.
   'tokenGauge.providers.codex.nativeStatusProbe',
   'tokenGauge.claude.statuslineSnapshotPath',
+  // Per machine (machine-overridable), and the only key setup writes, so a
+  // remote window never shares it with local windows. Precedence over the
+  // shared key: claudeSnapshotPathSetting.ts.
+  'tokenGauge.claude.statuslineSnapshotPathPerMachine',
 ] as const;
 
 export type TokenGaugeKey = (typeof TOKENGAUGE_KEYS)[number];

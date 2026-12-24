@@ -2,7 +2,17 @@ export type NativeSourceDoctorSeverity = 'ok' | 'info' | 'warning' | 'blocked';
 
 export type NativeSourceDoctorProviderId = 'claude' | 'codex';
 
-export type NativeSourceDoctorSettingsScope = 'default' | 'user' | 'workspace' | 'workspaceFolder';
+// `userOrRemote`: a user-level value in a remote window, where VS Code's public
+// inspect() cannot say whether it came from local User or Remote settings.
+export type NativeSourceDoctorSettingsScope =
+  | 'default'
+  | 'user'
+  | 'remote'
+  | 'userOrRemote'
+  | 'workspace'
+  | 'workspaceFolder';
+
+export type NativeSourceDoctorClaudePathSetting = 'perMachine' | 'shared' | 'none';
 
 export type NativeSourceDoctorRuleId =
   | 'doctor_claude_card_hidden'
@@ -58,6 +68,7 @@ export interface NativeSourceDoctorHostReport {
   readonly remoteKind: 'local' | 'remote';
   readonly remoteLabel?: string;
   readonly claudeSnapshotScope: NativeSourceDoctorSettingsScope;
+  readonly claudeSnapshotPathSetting: NativeSourceDoctorClaudePathSetting;
   readonly codexProbeScope: NativeSourceDoctorSettingsScope;
 }
 

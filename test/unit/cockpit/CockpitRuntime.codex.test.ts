@@ -1246,7 +1246,12 @@ suite('Cockpit runtime — Codex probe attempt diagnostics', () => {
     const cockpit = codexProbeDiagnosticsLines(attempt).join('\n');
     const doctor = renderNativeSourceDoctorReport({
       generatedAtMs: NOW_MS,
-      host: { remoteKind: 'local', claudeSnapshotScope: 'default', codexProbeScope: 'user' },
+      host: {
+        remoteKind: 'local',
+        claudeSnapshotScope: 'default',
+        claudeSnapshotPathSetting: 'none',
+        codexProbeScope: 'user',
+      },
       providers: [
         checkCodexNativeSource({
           visible: true,

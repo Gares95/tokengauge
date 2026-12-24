@@ -86,16 +86,41 @@ suite('Manifest <-> TOKENGAUGE_KEYS parity (CONF-01)', () => {
     );
     assert.match(
       snapPathCopy,
-      /local[^.]*settings may not affect/i,
-      'statuslineSnapshotPath copy must warn that local settings may not affect remote windows',
+      /applies your local User value/i,
+      'statuslineSnapshotPath copy must say remote windows inherit the local User value',
     );
-    // The disambiguation itself: a bare "User settings" warning is what caused
-    // the confusion, so the copy must qualify WHICH machine's settings it means.
+    // The disambiguation itself: the shared value follows the user into remote
+    // windows, so the copy must name the per-machine key that setup writes.
     assert.match(
       snapPathCopy,
-      /local desktop|that remote's own/i,
-      "statuslineSnapshotPath copy must say which machine's settings it means",
+      /statuslineSnapshotPathPerMachine/,
+      'statuslineSnapshotPath copy must name the per-machine setting setup writes',
     );
+  });
+
+  // Setup writes only this key. machine-overridable keeps one value per
+  // machine (remote windows do not inherit the local User value) while a
+  // Workspace or Folder value can still override it, like the shared key.
+  test('Per-machine snapshot path is machine-overridable; the shared key is unchanged', () => {
+    const properties = readManifestProperties() as Record<
+      string,
+      { type?: string; default?: unknown; scope?: string; markdownDescription?: string }
+    >;
+    const perMachine = properties['tokenGauge.claude.statuslineSnapshotPathPerMachine'];
+    assert.ok(perMachine, 'manifest missing tokenGauge.claude.statuslineSnapshotPathPerMachine');
+    assert.equal(perMachine.type, 'string');
+    assert.equal(perMachine.default, '');
+    assert.equal(perMachine.scope, 'machine-overridable');
+    const copy = perMachine.markdownDescription ?? '';
+    assert.match(copy, /^Cockpit \(native\):/, 'reads in the native cockpit band');
+    assert.match(copy, /takes precedence over #tokenGauge\.claude\.statuslineSnapshotPath#/);
+    assert.match(copy, /Workspace or Folder value of either setting still takes precedence/);
+    assert.match(copy, /no `\.claude` scanning, no log parsing/);
+
+    const shared = properties['tokenGauge.claude.statuslineSnapshotPath'];
+    assert.ok(shared, 'manifest missing tokenGauge.claude.statuslineSnapshotPath');
+    assert.equal(shared.scope, 'window', 'the shared key keeps its scope');
+    assert.equal(shared.default, '', 'the shared key keeps its default');
   });
 
   test('Provider card visibility settings are display-only and default visible', () => {
@@ -176,6 +201,7 @@ suite('Manifest <-> TOKENGAUGE_KEYS parity (CONF-01)', () => {
     assert.ok(claude, 'Claude settings section missing');
     assert.deepEqual(Object.keys(claude.properties ?? {}), [
       'tokenGauge.claude.statuslineSnapshotPath',
+      'tokenGauge.claude.statuslineSnapshotPathPerMachine',
       'tokenGauge.display.cards.claude.visible',
     ]);
     assert.equal(

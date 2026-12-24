@@ -381,7 +381,13 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
       // so a User-vs-Workspace/Folder override (why a tester sees "off" in User
       // settings yet the probe runs) is diagnosable. Scope LABEL only — never the
       // raw value, a path, an account, or a session id.
-      const codexProbeScope = codexProbeScopeOf();
+      // In a remote window VS Code's public inspect() folds local User and
+      // Remote values into one global value, so that level reads userOrRemote.
+      const codexProbeRoutingScope = codexProbeScopeOf();
+      const codexProbeScope =
+        codexProbeRoutingScope === 'user' && (vscode.env.remoteName ?? '').trim().length > 0
+          ? 'userOrRemote'
+          : codexProbeRoutingScope;
       const codexAttempt = codexProbeAttempts.snapshot();
       const { codexRetentionDiagnosticsLines } = await import(
         './cockpit/CodexProbeRetentionGate.js'
@@ -458,11 +464,11 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
         '',
         '- If the snapshot JSON file does not exist, Claude Code has not run the writer successfully yet.',
         '- Claude Code `statusLine.command` must invoke the writer command, for example `node .../claude-statusline-writer.mjs`.',
-        '- TokenGauge `tokenGauge.claude.statuslineSnapshotPath` must point to the snapshot JSON file or snapshot directory, not the writer script.',
+        '- TokenGauge `tokenGauge.claude.statuslineSnapshotPathPerMachine` or `tokenGauge.claude.statuslineSnapshotPath` must point to the snapshot JSON file or snapshot directory, not the writer script.',
         '- If the recorded status is `statusline_snapshot_missing_rate_limits` or `snapshot_dir_missing_rate_limits`, TokenGauge read the snapshot but Claude Code did not report 5h/weekly rate-limit fields. This is not a path problem, and TokenGauge will not guess a usage window.',
         '- Validate the recommended Node writer with `node --check .../claude-statusline-writer.mjs`.',
         '- Only custom shell writers need executable-bit and LF-line-ending checks.',
-        '- In WSL, Remote-SSH, or Dev Container windows, set TokenGauge values in the Remote or Workspace settings for the extension host. Local User settings may not affect this window.',
+        '- In WSL, Remote-SSH and Dev Container windows, VS Code also applies your local User settings unless Remote or Workspace settings override them. Set Up Claude statusLine stores the snapshot path per machine (`tokenGauge.claude.statuslineSnapshotPathPerMachine`), so each environment keeps its own.',
         '',
         '## Native Source Doctor',
         '',
@@ -610,6 +616,10 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
               vscode.workspace
                 .getConfiguration('tokenGauge')
                 .inspect<string>('claude.statuslineSnapshotPath'),
+            inspectClaudeSnapshotPerMachineScope: () =>
+              vscode.workspace
+                .getConfiguration('tokenGauge')
+                .inspect<string>('claude.statuslineSnapshotPathPerMachine'),
             inspectCodexProbeScope: () =>
               vscode.workspace
                 .getConfiguration('tokenGauge')
@@ -695,7 +705,7 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
               resolve(error === null || error === undefined);
             });
           }),
-        writeSnapshotPathSetting: async (value, scope) => {
+        writeSnapshotPathSetting: async (setting, value, scope) => {
           // Always User scope. The value is a MACHINE-SPECIFIC absolute path, and
           // Workspace scope would put it in the project's .vscode/settings.json:
           // a shared, committable file, where an absolute home path is wrong for
@@ -703,17 +713,23 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
           // Writing a versioned project file is a close cousin of the
           // ~/.claude/settings.json boundary we refuse to cross.
           //
-          // In a Remote/WSL/Dev Container window this may not be the scope the
-          // extension host reads. That case is REPORTED rather than guessed
-          // around: the report names the scope written and tells the user what to
-          // check, which keeps the last step in their hands.
+          // The per-machine key is machine-overridable, so VS Code stores a Global
+          // write in this machine's settings: local User in a local window, this
+          // remote's settings in a Remote/WSL/Dev Container window. Setup never
+          // touches the shared statuslineSnapshotPath, whose User value remote
+          // windows inherit.
           const target =
             scope === 'workspace'
               ? vscode.ConfigurationTarget.Workspace
               : vscode.ConfigurationTarget.Global;
-          await vscode.workspace
-            .getConfiguration('tokenGauge')
-            .update('claude.statuslineSnapshotPath', value, target);
+          await vscode.workspace.getConfiguration('tokenGauge').update(setting, value, target);
+        },
+        inspectSnapshotPathSettings: () => {
+          const configuration = vscode.workspace.getConfiguration('tokenGauge');
+          return {
+            shared: configuration.inspect<unknown>('claude.statuslineSnapshotPath'),
+            perMachine: configuration.inspect<unknown>('claude.statuslineSnapshotPathPerMachine'),
+          };
         },
         targetScope: () => 'user',
         remoteName: () => vscode.env.remoteName,

@@ -103,7 +103,15 @@
             "scope": "window",
             "order": 1,
             "title": "Statusline Snapshot Path",
-            "markdownDescription": "Cockpit (native): Claude statusLine snapshot path. Set this to the JSON snapshot file, or per-session snapshot directory, produced by your writer. Set Claude Code `statusLine.command` to the writer command, but set this TokenGauge value to the snapshot output, not the writer file. TokenGauge reads only this exact path (no `.claude` scanning, no log parsing). In WSL/Remote/Dev Container windows, configure this from inside that window with Remote or Workspace settings as needed; local desktop settings may not affect that remote host. Step-by-step setup: see the README \"Claude Code setup\" section."
+            "markdownDescription": "Cockpit (native): Claude statusLine snapshot path. Set this to the JSON snapshot file, or per-session snapshot directory, produced by your writer. Set Claude Code `statusLine.command` to the writer command, but set this TokenGauge value to the snapshot output, not the writer file. TokenGauge reads only this exact path (no `.claude` scanning, no log parsing). VS Code also applies your local User value in WSL, Remote-SSH and Dev Container windows unless Remote or Workspace settings override it. `Set Up Claude statusLine` writes #tokenGauge.claude.statuslineSnapshotPathPerMachine# instead, which each machine keeps separately. Step-by-step setup: see the README \"Claude Code setup\" section."
+          },
+          "tokenGauge.claude.statuslineSnapshotPathPerMachine": {
+            "type": "string",
+            "default": "",
+            "scope": "machine-overridable",
+            "order": 1,
+            "title": "Statusline Snapshot Path (This Machine)",
+            "markdownDescription": "Cockpit (native): this machine's Claude statusLine snapshot path, written by `Set Up Claude statusLine`. Each machine keeps its own value: local windows use your User settings, and WSL, Remote-SSH and Dev Container windows use that remote's settings, so setting it in one environment does not change another. When set, it takes precedence over #tokenGauge.claude.statuslineSnapshotPath# at the same settings level; a Workspace or Folder value of either setting still takes precedence over a User or Remote value. Leave empty to use #tokenGauge.claude.statuslineSnapshotPath#. TokenGauge reads only this exact path (no `.claude` scanning, no log parsing)."
           },
           "tokenGauge.display.cards.claude.visible": {
             "type": "boolean",

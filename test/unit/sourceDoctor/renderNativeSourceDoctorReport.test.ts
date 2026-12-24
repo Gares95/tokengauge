@@ -13,7 +13,12 @@ suite('Native Source Doctor — renderer', () => {
   test('Renders the expected readonly sections and next actions', () => {
     const rendered = renderNativeSourceDoctorReport({
       generatedAtMs: Date.parse('2026-09-03T12:00:00.000Z'),
-      host: { remoteKind: 'local', claudeSnapshotScope: 'workspace', codexProbeScope: 'user' },
+      host: {
+        remoteKind: 'local',
+        claudeSnapshotScope: 'workspace',
+        claudeSnapshotPathSetting: 'none',
+        codexProbeScope: 'user',
+      },
       providers: [
         {
           provider: 'claude',
@@ -40,6 +45,32 @@ suite('Native Source Doctor — renderer', () => {
     assert.match(rendered.body, /Claude snapshot effective scope: workspace/);
     assert.match(rendered.body, /Codex probe effective scope: user/);
     assert.match(rendered.body, /readonly, local-only, no settings writes/);
+    assert.match(rendered.body, /Claude snapshot path setting: not set/);
+  });
+
+  test('Renders closed labels for remote scopes and the snapshot path setting', () => {
+    const body = (
+      claudeSnapshotScope: NativeSourceDoctorReport['host']['claudeSnapshotScope'],
+      claudeSnapshotPathSetting: NativeSourceDoctorReport['host']['claudeSnapshotPathSetting'],
+    ) =>
+      renderNativeSourceDoctorReport({
+        generatedAtMs: Date.parse('2026-09-03T12:00:00.000Z'),
+        host: {
+          remoteKind: 'remote',
+          remoteLabel: 'wsl',
+          claudeSnapshotScope,
+          claudeSnapshotPathSetting,
+          codexProbeScope: 'userOrRemote',
+        },
+        providers: [],
+      }).body;
+    const shared = body('userOrRemote', 'shared');
+    assert.match(shared, /Claude snapshot effective scope: user or remote/);
+    assert.match(shared, /Claude snapshot path setting: shared/);
+    assert.match(shared, /Codex probe effective scope: user or remote/);
+    const machine = body('remote', 'perMachine');
+    assert.match(machine, /Claude snapshot effective scope: remote/);
+    assert.match(machine, /Claude snapshot path setting: per-machine/);
   });
 
   test('Redacts sentinel strings from provider text before rendering', () => {
@@ -49,6 +80,7 @@ suite('Native Source Doctor — renderer', () => {
         remoteKind: 'remote',
         remoteLabel: PRIVACY_SENTINELS.fakePosixPath,
         claudeSnapshotScope: 'workspace',
+        claudeSnapshotPathSetting: 'none',
         codexProbeScope: 'workspaceFolder',
       },
       providers: [

@@ -379,7 +379,10 @@ suite('GaugeCockpitViewProvider', () => {
     assert.equal(infos.length, 1);
     assert.match(infos[0] ?? '', /Remote: wsl/);
     assert.match(infos[0] ?? '', /Remote or Workspace settings/);
-    assert.match(infos[0] ?? '', /Local User settings may not affect/);
+    assert.match(
+      infos[0] ?? '',
+      /local User settings also apply in this window unless Remote or Workspace settings override them/,
+    );
   });
 
   test('Inbound openSettings warns about Remote scope when TokenGauge runs remotely', () => {
@@ -404,7 +407,10 @@ suite('GaugeCockpitViewProvider', () => {
     assert.equal(infos.length, 1);
     assert.match(infos[0] ?? '', /Remote: wsl/);
     assert.match(infos[0] ?? '', /Remote or Workspace settings/);
-    assert.match(infos[0] ?? '', /Local User settings may not affect/);
+    assert.match(
+      infos[0] ?? '',
+      /local User settings also apply in this window unless Remote or Workspace settings override them/,
+    );
   });
 
   // When a Workspace scope controls the effective probe value,

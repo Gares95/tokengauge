@@ -200,8 +200,8 @@ async function openCodexSettings(
 export function remoteSettingsScopeMessage(remoteName: string): string {
   return (
     `TokenGauge is running in Remote: ${remoteName}. ` +
-    'Set this value in Remote or Workspace settings for this window. ' +
-    'Local User settings may not affect this window. In Settings, use the Remote tab or Workspace scope when available.'
+    'Your local User settings also apply in this window unless Remote or Workspace settings override them. ' +
+    'To use a different value in this window, set it on the Remote tab or in Workspace settings.'
   );
 }
 

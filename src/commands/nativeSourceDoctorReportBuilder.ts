@@ -11,6 +11,7 @@ import {
   codexProbeVisibleForCockpit,
   resolveProviderCardVisibility,
 } from '../cockpit/providerCardVisibility';
+import { resolveClaudeSnapshotPathSetting } from '../config/claudeSnapshotPathSetting';
 import { buildNativeSourceDoctorReport } from '../core/sourceDoctor/NativeSourceDoctor';
 import type {
   NativeSourceDoctorReport,
@@ -44,6 +45,7 @@ export interface NativeSourceDoctorReportBuilderDeps {
   readonly getInstallSalt: () => Promise<string>;
   readonly remoteName: () => string | undefined;
   readonly inspectClaudeSnapshotScope: () => SettingInspection<string> | undefined;
+  readonly inspectClaudeSnapshotPerMachineScope: () => SettingInspection<string> | undefined;
   readonly inspectCodexProbeScope: () => SettingInspection<boolean> | undefined;
   readonly codexProbeState: () => NativeSourceDoctorCodexState;
   readonly now: () => Date;
@@ -57,13 +59,36 @@ export interface NativeSourceDoctorReportBuilderDeps {
   readonly readStatsCacheCandidates?: typeof defaultReadStatsCacheCandidates;
 }
 
+// In a remote window the public inspect() folds local User and Remote values of
+// a window-scoped key into one globalValue, so that level reads userOrRemote.
+// No settings file is read to tell them apart.
 export function settingScopeFromInspection<T>(
   inspection: SettingInspection<T> | undefined,
+  remote: boolean,
 ): NativeSourceDoctorSettingsScope {
   if (inspection?.workspaceFolderValue !== undefined) return 'workspaceFolder';
   if (inspection?.workspaceValue !== undefined) return 'workspace';
-  if (inspection?.globalValue !== undefined) return 'user';
+  if (inspection?.globalValue !== undefined) return remote ? 'userOrRemote' : 'user';
   return 'default';
+}
+
+// A machine-overridable value at the user level is never inherited from the
+// local User settings in a remote window, so there it is the Remote value.
+function claudeSnapshotScope(
+  resolution: ReturnType<typeof resolveClaudeSnapshotPathSetting>,
+  remote: boolean,
+): NativeSourceDoctorSettingsScope {
+  switch (resolution.level) {
+    case 'workspaceFolder':
+      return 'workspaceFolder';
+    case 'workspace':
+      return 'workspace';
+    case 'global':
+      if (!remote) return 'user';
+      return resolution.key === 'perMachine' ? 'remote' : 'userOrRemote';
+    default:
+      return 'default';
+  }
 }
 
 export async function buildNativeSourceDoctorReportFromHost(
@@ -88,13 +113,18 @@ export async function buildNativeSourceDoctorReportFromHost(
   const statsCachePath = cardVisibility.claude
     ? deps.join(deps.homedir(), '.claude', 'stats-cache.json')
     : undefined;
-  const codexProbeScope = settingScopeFromInspection(deps.inspectCodexProbeScope());
-  const claudeSnapshotScope = settingScopeFromInspection(deps.inspectClaudeSnapshotScope());
+  const remote = (deps.remoteName() ?? '').trim().length > 0;
+  const codexProbeScope = settingScopeFromInspection(deps.inspectCodexProbeScope(), remote);
+  const claudePath = resolveClaudeSnapshotPathSetting(
+    deps.inspectClaudeSnapshotScope(),
+    deps.inspectClaudeSnapshotPerMachineScope(),
+  );
   const codexState = deps.codexProbeState();
   return buildNativeSourceDoctorReport({
     generatedAtMs: deps.now().getTime(),
     remoteLabel: deps.remoteName(),
-    claudeSnapshotScope,
+    claudeSnapshotScope: claudeSnapshotScope(claudePath, remote),
+    claudeSnapshotPathSetting: claudePath.key,
     codexProbeScope,
     claude: {
       visible: cardVisibility.claude,

@@ -7,6 +7,7 @@ import {
   checkCodexNativeSource,
 } from './checkCodexNativeSource';
 import type {
+  NativeSourceDoctorClaudePathSetting,
   NativeSourceDoctorProviderReport,
   NativeSourceDoctorReport,
   NativeSourceDoctorSettingsScope,
@@ -16,6 +17,7 @@ export interface BuildNativeSourceDoctorReportInput {
   readonly generatedAtMs: number;
   readonly remoteLabel?: string;
   readonly claudeSnapshotScope: NativeSourceDoctorSettingsScope;
+  readonly claudeSnapshotPathSetting: NativeSourceDoctorClaudePathSetting;
   readonly codexProbeScope: NativeSourceDoctorSettingsScope;
   readonly claude: ClaudeNativeSourceDoctorInput;
   readonly codex: CodexNativeSourceDoctorInput;
@@ -40,6 +42,7 @@ export function buildNativeSourceDoctorReport(
       remoteKind: remoteLabel === undefined ? 'local' : 'remote',
       ...(remoteLabel !== undefined ? { remoteLabel } : {}),
       claudeSnapshotScope: input.claudeSnapshotScope,
+      claudeSnapshotPathSetting: input.claudeSnapshotPathSetting,
       codexProbeScope: input.codexProbeScope,
     },
     providers,

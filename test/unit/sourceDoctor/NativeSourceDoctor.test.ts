@@ -15,6 +15,7 @@ suite('Native Source Doctor — report builder', () => {
       generatedAtMs: Date.parse('2026-09-03T12:00:00.000Z'),
       remoteLabel: 'wsl',
       claudeSnapshotScope: 'workspaceFolder',
+      claudeSnapshotPathSetting: 'shared',
       codexProbeScope: 'workspace',
       claude: {
         visible: true,
@@ -61,6 +62,7 @@ suite('Native Source Doctor — host report builder', () => {
     getInstallSalt: async () => 'test-salt-0123456789',
     remoteName: () => undefined,
     inspectClaudeSnapshotScope: () => undefined,
+    inspectClaudeSnapshotPerMachineScope: () => undefined,
     inspectCodexProbeScope: () => undefined,
     codexProbeState: () => ({ attempt: neverRun(), valuePublished: false }),
     now: () => new Date('2026-09-03T12:00:00.000Z'),
@@ -144,7 +146,58 @@ suite('Native Source Doctor — host report builder', () => {
     assert.equal(report.host.remoteKind, 'remote');
     assert.equal(report.host.remoteLabel, 'ssh-remote');
     assert.equal(report.host.claudeSnapshotScope, 'workspace');
-    assert.equal(report.host.codexProbeScope, 'user');
+    assert.equal(report.host.codexProbeScope, 'userOrRemote');
     assert.equal(JSON.stringify(report).includes('/private/workspace'), false);
+  });
+
+  // VS Code's public inspect() cannot tell local User from Remote for a
+  // window-scoped key, but a machine-overridable value at the user level in a
+  // remote window can only be the Remote value.
+  test('Labels the Claude snapshot scope truthfully in local and remote windows', async () => {
+    const { buildNativeSourceDoctorReportFromHost } = await import(
+      '../../../src/commands/nativeSourceDoctorReportBuilder.js'
+    );
+    const cases = [
+      [undefined, { globalValue: '/s.json' }, undefined, 'user', 'shared'],
+      [undefined, undefined, { globalValue: '/m.json' }, 'user', 'perMachine'],
+      ['wsl', { globalValue: '/s.json' }, undefined, 'userOrRemote', 'shared'],
+      ['wsl', undefined, { globalValue: '/m.json' }, 'remote', 'perMachine'],
+      ['wsl', { globalValue: '/s.json' }, { globalValue: '/m.json' }, 'remote', 'perMachine'],
+      ['wsl', { workspaceValue: '/s.json' }, { globalValue: '/m.json' }, 'workspace', 'shared'],
+      ['wsl', { workspaceFolderValue: '/s.json' }, undefined, 'workspaceFolder', 'shared'],
+      ['wsl', undefined, { workspaceValue: '/m.json' }, 'workspace', 'perMachine'],
+      ['wsl', undefined, undefined, 'default', 'none'],
+      [undefined, { defaultValue: '' }, { defaultValue: '' }, 'default', 'none'],
+    ] as const;
+    for (const [remote, shared, perMachine, scope, setting] of cases) {
+      const report = await buildNativeSourceDoctorReportFromHost({
+        ...baseDeps(),
+        remoteName: () => remote,
+        inspectClaudeSnapshotScope: () => shared,
+        inspectClaudeSnapshotPerMachineScope: () => perMachine,
+      });
+      const label = `${String(remote)} ${JSON.stringify(shared)} ${JSON.stringify(perMachine)}`;
+      assert.equal(report.host.claudeSnapshotScope, scope, label);
+      assert.equal(report.host.claudeSnapshotPathSetting, setting, label);
+      assert.equal(/\/[sm]\.json/.test(JSON.stringify(report)), false, label);
+    }
+  });
+
+  test('Labels a user-level Codex probe value in a remote window user or remote', async () => {
+    const { buildNativeSourceDoctorReportFromHost } = await import(
+      '../../../src/commands/nativeSourceDoctorReportBuilder.js'
+    );
+    const report = await buildNativeSourceDoctorReportFromHost({
+      ...baseDeps(),
+      remoteName: () => 'wsl',
+      inspectCodexProbeScope: () => ({ globalValue: true }),
+    });
+    assert.equal(report.host.codexProbeScope, 'userOrRemote');
+    const codex = report.providers.find((provider) => provider.provider === 'codex');
+    const scopes = (codex?.findings ?? []).flatMap((finding) =>
+      (finding.facts ?? []).filter((fact) => fact.name === 'effective scope'),
+    );
+    assert.ok(scopes.length > 0, 'no effective scope fact');
+    for (const fact of scopes) assert.equal(fact.value, 'userOrRemote');
   });
 });
