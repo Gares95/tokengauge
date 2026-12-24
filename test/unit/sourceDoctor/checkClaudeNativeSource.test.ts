@@ -4,7 +4,11 @@ import {
   type SourceCandidate,
 } from '../../../src/core/cockpit/SourcePriorityResolver';
 import { parseWriterTimestamp } from '../../../src/core/cockpit/writerTimestampFreshness';
-import { checkClaudeNativeSource } from '../../../src/core/sourceDoctor/checkClaudeNativeSource';
+import {
+  checkClaudeNativeSource,
+  otherSystemPathForm,
+} from '../../../src/core/sourceDoctor/checkClaudeNativeSource';
+import { renderNativeSourceDoctorReport } from '../../../src/core/sourceDoctor/renderNativeSourceDoctorReport';
 import { IdHasher } from '../../../src/security/IdHasher';
 
 const NOW = new Date('2026-09-03T12:00:00.000Z');
@@ -35,6 +39,7 @@ function baseInput(overrides: Partial<Parameters<typeof checkClaudeNativeSource>
     hasher,
     now: () => NOW,
     readStatsCacheCandidates: () => [],
+    platform: 'linux',
     ...overrides,
   } satisfies Parameters<typeof checkClaudeNativeSource>[0];
 }
@@ -286,5 +291,113 @@ suite('Native Source Doctor — Claude checks', () => {
     assert.ok(stats);
     assert.equal(stats.severity, 'ok');
     assert.deepEqual(stats.facts?.find((fact) => fact.name === 'candidate count')?.value, 1);
+  });
+});
+
+type FormCase = readonly [string, NodeJS.Platform, 'windows' | 'posix' | undefined];
+
+suite('Native Source Doctor — Claude path from another operating system', () => {
+  const missing = () => {
+    throw new Error('ENOENT');
+  };
+
+  test('Recognizes only forms that cannot be a local path on this host', () => {
+    const cases: readonly FormCase[] = [
+      ['C:\\Users\\dev\\snapshot.json', 'linux', 'windows'],
+      ['c:/Users/dev/snapshot.json', 'linux', 'windows'],
+      ['  C:/Users/dev/snapshot.json  ', 'darwin', 'windows'],
+      ['\\\\server\\share\\snapshot.json', 'linux', 'windows'],
+      ['\\\\wsl.localhost\\Ubuntu\\home\\dev\\snapshot.json', 'darwin', 'windows'],
+      ['/home/dev/snapshot.json', 'linux', undefined],
+      ['/mnt/c/Users/dev/snapshot.json', 'linux', undefined],
+      ['//server/share/snapshot.json', 'linux', undefined],
+      ['~/snapshot.json', 'linux', undefined],
+      ['relative/snapshot.json', 'darwin', undefined],
+      ['C:', 'linux', undefined],
+      ['C:snapshot.json', 'linux', undefined],
+      ['/home/dev/snapshot.json', 'win32', 'posix'],
+      ['  /home/dev/snapshot.json', 'win32', 'posix'],
+      ['//server/share/snapshot.json', 'win32', undefined],
+      ['C:\\Users\\dev\\snapshot.json', 'win32', undefined],
+      ['C:/Users/dev/snapshot.json', 'win32', undefined],
+      ['\\\\server\\share\\snapshot.json', 'win32', undefined],
+      ['~/snapshot.json', 'win32', undefined],
+      ['relative\\snapshot.json', 'win32', undefined],
+    ];
+    for (const [path, platform, expected] of cases) {
+      assert.equal(otherSystemPathForm(path, platform), expected, `${platform} ${path}`);
+    }
+  });
+
+  test('A missing snapshot at another system path keeps its rule and adds a closed hint', () => {
+    for (const [configuredLocation, platform] of [
+      ['C:/Users/dev/.tokengauge/claude/statusline-snapshot.json', 'linux'],
+      ['/home/dev/.tokengauge/claude/statusline-snapshot.json', 'win32'],
+    ] as const) {
+      const report = checkClaudeNativeSource(
+        baseInput({ configuredLocation, platform, readFile: missing }),
+      );
+      const finding = report.findings[0];
+      assert.equal(finding?.ruleId, 'doctor_claude_snapshot_missing');
+      assert.equal(finding?.severity, 'warning');
+      assert.deepEqual(finding?.facts, [
+        { name: 'snapshot mode', value: 'single file' },
+        { name: 'configured path form', value: 'another operating system' },
+      ]);
+      assert.match(finding?.action ?? '', /looks like a path for another operating system/);
+      assert.match(finding?.action ?? '', /Run Set Up Claude statusLine in this window/);
+    }
+  });
+
+  test('A missing snapshot at a native or ambiguous path keeps the generic finding', () => {
+    for (const [configuredLocation, platform] of [
+      ['/home/dev/.tokengauge/claude/statusline-snapshot.json', 'linux'],
+      ['C:/Users/dev/.tokengauge/claude/statusline-snapshot.json', 'win32'],
+      ['//server/share/statusline-snapshot.json', 'win32'],
+    ] as const) {
+      const report = checkClaudeNativeSource(
+        baseInput({ configuredLocation, platform, readFile: missing }),
+      );
+      const finding = report.findings[0];
+      assert.equal(finding?.ruleId, 'doctor_claude_snapshot_missing');
+      assert.deepEqual(finding?.facts, [{ name: 'snapshot mode', value: 'single file' }]);
+      assert.doesNotMatch(finding?.action ?? '', /another operating system/);
+    }
+  });
+
+  test('A readable snapshot is never given the other-system hint', () => {
+    const report = checkClaudeNativeSource(
+      baseInput({ configuredLocation: '/home/dev/snapshot.json', platform: 'win32' }),
+    );
+    assert.equal(report.findings[0]?.ruleId, 'doctor_claude_snapshot_loaded');
+    assert.ok(!JSON.stringify(report).includes('another operating system'));
+  });
+
+  test('The rendered report shows no part of the configured path', () => {
+    for (const [configuredLocation, platform, segments] of [
+      ['C:\\TgPrivSegOne\\TgPrivSegTwo\\TgPrivSegThree.json', 'linux', ['TgPrivSeg']],
+      ['\\\\TgPrivHost\\TgPrivShare\\TgPrivFile.json', 'darwin', ['TgPriv']],
+      ['/tgprivsega/tgprivsegb/tgprivsegc.json', 'win32', ['tgprivseg']],
+    ] as const) {
+      const claude = checkClaudeNativeSource(
+        baseInput({ configuredLocation, platform, readFile: missing }),
+      );
+      const rendered = renderNativeSourceDoctorReport({
+        generatedAtMs: NOW.getTime(),
+        host: {
+          remoteKind: 'local',
+          claudeSnapshotScope: 'user',
+          claudeSnapshotPathSetting: 'perMachine',
+          codexProbeScope: 'default',
+        },
+        providers: [claude],
+      }).body;
+      assert.match(rendered, /configured path form: another operating system/);
+      for (const segment of segments) {
+        assert.ok(!rendered.includes(segment), `${platform}: path segment rendered`);
+        assert.ok(!JSON.stringify(claude).includes(segment), `${platform}: path segment in report`);
+      }
+      assert.ok(!rendered.includes(configuredLocation));
+    }
   });
 });

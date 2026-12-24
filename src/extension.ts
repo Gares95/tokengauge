@@ -642,6 +642,7 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
               }
             },
             listDir: (location) => fs.readdirSync(location),
+            platform: process.platform,
             fileMtimeMs: (location) => {
               try {
                 return fs.statSync(location).mtimeMs;

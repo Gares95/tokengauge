@@ -57,6 +57,7 @@ export interface NativeSourceDoctorReportBuilderDeps {
   readonly fileMtimeMs: (location: string) => number | undefined;
   readonly isFile: (location: string) => boolean;
   readonly readStatsCacheCandidates?: typeof defaultReadStatsCacheCandidates;
+  readonly platform: NodeJS.Platform;
 }
 
 // In a remote window the public inspect() folds local User and Remote values of
@@ -148,6 +149,7 @@ export async function buildNativeSourceDoctorReportFromHost(
       hasher,
       now: deps.now,
       readStatsCacheCandidates: deps.readStatsCacheCandidates ?? defaultReadStatsCacheCandidates,
+      platform: deps.platform,
     },
     codex: {
       visible: cardVisibility.codex,

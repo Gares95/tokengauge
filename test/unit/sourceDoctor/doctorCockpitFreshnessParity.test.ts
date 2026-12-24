@@ -52,6 +52,7 @@ function doctorClass(timestamp: string | undefined, nowMs: number): FreshnessCla
     hasher,
     now: () => new Date(nowMs),
     readStatsCacheCandidates: () => [],
+    platform: 'linux',
   });
   const ruleIds = report.findings.map((finding) => finding.ruleId);
   if (ruleIds.includes('doctor_claude_snapshot_loaded')) return 'fresh';

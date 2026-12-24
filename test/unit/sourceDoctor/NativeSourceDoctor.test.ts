@@ -29,6 +29,7 @@ suite('Native Source Doctor — report builder', () => {
         join: (...parts: string[]) => parts.join('/'),
         hasher,
         now: () => new Date('2026-09-03T12:00:00.000Z'),
+        platform: 'linux',
       },
       codex: {
         visible: true,
@@ -76,6 +77,7 @@ suite('Native Source Doctor — host report builder', () => {
     fileMtimeMs: () => undefined,
     isFile: () => false,
     readStatsCacheCandidates: () => [],
+    platform: 'linux' as const,
   });
 
   test('Builds the production report with both providers and no raw snapshot path read', async () => {
