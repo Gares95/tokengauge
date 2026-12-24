@@ -120,7 +120,10 @@ decide:
   probe (within the roughly 2-minute sample-age bound described under
   [Status bar, badges, and timing](../README.md#status-bar-badges-and-timing)).
   A held sample past that bound is labeled **"Stale · showing last-known"**; the
-  value is kept but no longer claims to be current.
+  value is kept but no longer claims to be current. A value that no probe has
+  confirmed for about 5 minutes, or that TokenGauge keeps after a failed check,
+  also reads last known, and a newer probe reporting a lower value in the same
+  usage window does not refresh the freshness of a higher value TokenGauge keeps.
 - Use the inline statusline as a **manual cross-check only**, and run `/status`
   in Codex to refresh it before comparing.
 - Run **TokenGauge: Refresh Native Status (Cockpit)** to force a fresh app-server

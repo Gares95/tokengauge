@@ -269,6 +269,28 @@ forbidPhrases(
   'stale-statusline-freshness-guidance',
 );
 
+// README and CHANGELOG must state the per-platform Codex cleanup limits and the
+// resume delay after sleep, and never claim that closing the cockpit cancels a
+// probe: closing the view is not consent withdrawal.
+requirePhrases(
+  'README.md',
+  [
+    'on Windows TokenGauge asks only that process to end',
+    'Closing the cockpit view does not cancel a probe',
+    'After the computer wakes from sleep',
+    'TokenGauge sends no further termination signal',
+  ],
+  'missing-codex-cleanup-limits',
+);
+requirePhrases('CHANGELOG.md', ['on Windows only that process'], 'missing-codex-cleanup-limits');
+for (const file of ['README.md', 'CHANGELOG.md']) {
+  forbidPhrases(
+    file,
+    ['closing the cockpit cancels', 'closing the cockpit view cancels'],
+    'codex-cockpit-close-cancels',
+  );
+}
+
 // README and ACCURACY must explain idle staleness and unknown writer freshness
 // consistently with ADR-005 §Freshness.
 requirePhrases(

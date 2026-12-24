@@ -570,6 +570,14 @@ function viewModelFromState(
   };
 }
 
+export function cardsCarryCodexValue(cards: readonly GaugeCardViewModel[]): boolean {
+  return cards.some(
+    (card) =>
+      card.agent === 'codex' &&
+      [card.session, card.weekly, card.context].some((gauge) => gauge.usedPct !== undefined),
+  );
+}
+
 export function buildGaugeCardViewModels(
   options: BuildGaugeCardViewModelsOptions,
 ): GaugeCardViewModel[] {

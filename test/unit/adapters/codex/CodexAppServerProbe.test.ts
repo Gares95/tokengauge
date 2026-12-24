@@ -18,6 +18,7 @@ import {
   type CodexProbeRunRequest,
   mapProbeResultToCandidate,
 } from '../../../../src/adapters/codex/CodexAppServerProbe';
+import type { CodexGatedProbeMarkers } from '../../../../src/adapters/codex/CodexStatusSource';
 import { findRepoRoot } from '../../../_helpers/repoRoot';
 
 const FIXTURE = JSON.parse(
@@ -708,6 +709,71 @@ suite('CodexAppServerProbe: sanitized stage markers', () => {
     if (result.ok) return;
     assert.equal(result.reason, 'codex_probe_timeout');
     assert.equal(result.ioStage, 'none', 'no stdout chunk ⇒ child never flushed to our pipe');
+  });
+
+  test('P-1 onProgress reports the current markers at each stage reached and each I/O event', async () => {
+    const progress: CodexGatedProbeMarkers[] = [];
+    const runner: CodexProbeRunner = async (request) => {
+      request.onIo?.('stderr_chunk');
+      const exchange: CodexProbeExchange = {
+        writeLine: () => {
+          request.onIo?.('stdin_write_started');
+          request.onIo?.('stdin_write_completed');
+        },
+        readResult: async (id: number) => {
+          for (const event of [
+            'stdout_chunk_received',
+            'stdout_line_received',
+            'stdout_json_parsed',
+            'response_matched',
+          ] as const) {
+            request.onIo?.(event);
+          }
+          return id === 1 ? FIXTURE.initialize : { rateLimits: FIXTURE.rateLimits };
+        },
+      };
+      return { found: true, stderr: '', exchange, kill: () => {} };
+    };
+    const probe = new CodexAppServerProbe({
+      runner,
+      now: NOW,
+      extensionVersion: '1.2.3',
+      onProgress: (markers) => progress.push(markers),
+    });
+    const result = await probe.run();
+    assert.equal(result.ok, true);
+
+    const row = (
+      stage: CodexGatedProbeMarkers['stage'],
+      ioStage: CodexGatedProbeMarkers['ioStage'],
+      sawStderr: boolean,
+      stdoutChunks: number,
+    ): CodexGatedProbeMarkers => ({ stage, ioStage, sawStderr, stdoutChunks, exitBucket: 'none' });
+    const matched = (stage: CodexGatedProbeMarkers['stage'], chunks: number) =>
+      row(stage, 'response_matched', true, chunks);
+    assert.deepEqual(progress, [
+      row('spawn_attempted', 'none', false, 0),
+      row('spawn_attempted', 'none', true, 0),
+      row('spawned', 'none', true, 0),
+      row('spawned', 'stdin_write_started', true, 0),
+      row('spawned', 'stdin_write_completed', true, 0),
+      row('initialize_sent', 'stdin_write_completed', true, 0),
+      row('initialize_sent', 'stdout_chunk_received', true, 1),
+      row('initialize_sent', 'stdout_line_received', true, 1),
+      row('initialize_sent', 'stdout_json_parsed', true, 1),
+      matched('initialize_sent', 1),
+      matched('initialize_received', 1),
+      matched('initialize_received', 1),
+      matched('initialize_received', 1),
+      matched('initialized_sent', 1),
+      matched('initialized_sent', 1),
+      matched('initialized_sent', 1),
+      matched('ratelimits_sent', 1),
+      // A later reply's events never lower the furthest I/O stage; the chunk still counts.
+      ...Array.from({ length: 4 }, () => matched('ratelimits_sent', 2)),
+      matched('ratelimits_received', 2),
+      matched('parsed', 2),
+    ]);
   });
 });
 

@@ -48,10 +48,11 @@ export const FRESHNESS_DETAIL_MS = 60 * 60 * 1000; // 60 minutes
 // fields simply do not compete for that slot.
 export interface SourceCandidate {
   readonly sourceTier: SourceTier;
-  // Evidence time, set by each source: a Claude statusLine candidate uses the writer's timestamp,
-  // never the read time; other sources use their own read or probe time. Absent means freshness
-  // is unknown (shown last-known, with no age).
+  // Evidence time: when the native evidence behind the value was acquired (a Claude statusLine
+  // uses the writer's timestamp, never the read time). Absent means freshness is unknown (shown
+  // last-known, with no age). `lastKnown` marks a value its source knows is unconfirmed.
   readonly producedAtMs?: number;
+  readonly lastKnown?: true;
   // The writer's strictly parsed timestamp, kept even when it is too far ahead to
   // anchor freshness so the Source Doctor can say why freshness is unknown.
   // Undefined when the snapshot has no usable timestamp.
@@ -130,6 +131,7 @@ interface FieldCandidate<T> {
   readonly tier: SourceTier;
   readonly value: T;
   readonly producedAtMs?: number;
+  readonly lastKnown?: true;
   readonly confidence?: Confidence;
 }
 
@@ -152,7 +154,7 @@ function selectField<T>(
   const nowMs = ctx.now().getTime();
   const threshold = freshnessThreshold(field);
   const isStale = (c: FieldCandidate<T>): boolean =>
-    c.producedAtMs === undefined || nowMs - c.producedAtMs > threshold;
+    c.lastKnown === true || c.producedAtMs === undefined || nowMs - c.producedAtMs > threshold;
 
   // Rank: strongest tier first; tie-break fresher (smaller age), with a known
   // anchor ahead of an unknown one.
@@ -211,6 +213,7 @@ function collect<T>(
         tier: c.sourceTier,
         value,
         ...(c.producedAtMs !== undefined ? { producedAtMs: c.producedAtMs } : {}),
+        ...(c.lastKnown !== undefined ? { lastKnown: c.lastKnown } : {}),
         ...(c.confidence !== undefined ? { confidence: c.confidence } : {}),
       });
     }

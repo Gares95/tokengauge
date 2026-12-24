@@ -1,11 +1,5 @@
 import { readStatsCacheCandidates as defaultReadStatsCacheCandidates } from '../adapters/claudeCode/ClaudeStatsCacheSource';
-import type {
-  CodexCliResolverLabel,
-  CodexCliResolverStage,
-  CodexProbeExitBucket,
-  CodexProbeIoStage,
-  CodexProbeStage,
-} from '../adapters/codex/CodexAppServerProbe';
+import type { CodexProbeAttemptSnapshot } from '../adapters/codex/CodexProbeAttemptRecorder';
 import type { CodexProbeRetentionDiagnosticsSnapshot } from '../cockpit/CodexProbeRetentionGate';
 import {
   MAX_SNAPSHOT_FILES,
@@ -41,13 +35,8 @@ export interface NativeSourceDoctorConfigSnapshot {
 export interface NativeSourceDoctorCodexState {
   readonly loop?: CockpitLoopDiagnosticsSnapshot;
   readonly retention?: CodexProbeRetentionDiagnosticsSnapshot;
-  readonly lastProbeStage: CodexProbeStage;
-  readonly lastProbeIoStage: CodexProbeIoStage;
-  readonly sawStderr: boolean;
-  readonly stdoutChunks: number;
-  readonly exitBucket: CodexProbeExitBucket;
-  readonly cliResolver: CodexCliResolverLabel;
-  readonly cliResolverStage: CodexCliResolverStage;
+  readonly valuePublished: boolean;
+  readonly attempt: CodexProbeAttemptSnapshot;
 }
 
 export interface NativeSourceDoctorReportBuilderDeps {
@@ -137,13 +126,8 @@ export async function buildNativeSourceDoctorReportFromHost(
       effectiveScope: codexProbeScope,
       loop: codexState.loop,
       retention: codexState.retention,
-      lastProbeStage: codexState.lastProbeStage,
-      lastProbeIoStage: codexState.lastProbeIoStage,
-      sawStderr: codexState.sawStderr,
-      stdoutChunks: codexState.stdoutChunks,
-      exitBucket: codexState.exitBucket,
-      cliResolver: codexState.cliResolver,
-      cliResolverStage: codexState.cliResolverStage,
+      codexValuePublished: codexState.valuePublished,
+      attempt: codexState.attempt,
     },
   });
 }

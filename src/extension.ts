@@ -10,8 +10,15 @@
  * Integration tests run under `ExtensionMode.Test`; only that mode receives
  * the internal test seam used to inspect sanitized extension-host state.
  */
-import * as nodePath from 'node:path';
 import * as vscode from 'vscode';
+import {
+  codexProbeDiagnosticsLines,
+  createCodexProbeAttemptRecorder,
+} from './adapters/codex/CodexProbeAttemptRecorder';
+import { createCockpitLoopLifecycle } from './cockpit/CockpitLoopLifecycle';
+import type { CockpitRuntime } from './cockpit/CockpitRuntime';
+import { createInterimCardHandlers } from './cockpit/cockpitInterimCards';
+import { cardsCarryCodexValue, type GaugeCardViewModel } from './cockpit/GaugeCardViewModel';
 import {
   GaugeCockpitViewProvider as GaugeCockpitViewProviderClass,
   type GaugeCockpitViewProviderTestState,
@@ -45,35 +52,6 @@ let lastActivationMs: number | undefined;
 // consent gate spawns no codex process. Module-scope so it survives across the
 // activate() return value closure.
 let cockpitCodexSpawnCount = 0;
-// The SANITIZED stage the most recent Codex probe reached
-// (spawned / initialize_sent / ratelimits_sent / completed / cli_not_found / …).
-// Surfaced in Cockpit Diagnostics so an installed-VSIX timeout is diagnosable —
-// it tells WHERE the exchange hung. Closed-set label only; never a payload/path.
-let cockpitCodexLastProbeStage: import('./adapters/codex/CodexAppServerProbe').CodexProbeStage =
-  'idle';
-// round 9: the furthest child-process I/O milestone + whether stderr was seen.
-let cockpitCodexLastProbeIoStage: import('./adapters/codex/CodexAppServerProbe').CodexProbeIoStage =
-  'none';
-let cockpitCodexLastProbeSawStderr = false;
-// round 12: stdout chunk count + child-exit bucket — distinguish a no-output hang
-// (0 chunks, exit 'none') from a child that exited early (wrong binary / startup error).
-let cockpitCodexLastProbeStdoutChunks = 0;
-let cockpitCodexLastProbeExitBucket: import('./adapters/codex/CodexAppServerProbe').CodexProbeExitBucket =
-  'none';
-let cockpitCodexCliResolver: import('./adapters/codex/CodexAppServerProbe').CodexCliResolverLabel =
-  'not_found';
-let cockpitCodexCliResolverStage: import('./adapters/codex/CodexAppServerProbe').CodexCliResolverStage =
-  'nvm_not_found';
-type CodexProbeCwdLabel = 'unset' | 'home' | 'codex_home' | 'configured';
-let cockpitCodexProbeCwdLabel: CodexProbeCwdLabel = 'unset';
-
-function labelCodexProbeCwd(cwd: string, home: string): CodexProbeCwdLabel {
-  const resolvedCwd = nodePath.resolve(cwd);
-  const resolvedHome = nodePath.resolve(home);
-  if (resolvedCwd === resolvedHome) return 'home';
-  if (resolvedCwd === nodePath.resolve(nodePath.join(home, '.codex'))) return 'codex_home';
-  return 'configured';
-}
 
 export interface TokenGaugeTestApi {
   readonly configService: ConfigService | undefined;
@@ -150,19 +128,12 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
   // chokidar or the candidate readers. The Codex probe seam records every
   // spawn ATTEMPT into a module counter so the default-profile integration test
   // can prove ZERO spawns without touching the real codex binary.
-  let cockpitLoop:
-    | import('./cockpit/NativeStatusRefreshLoop').NativeStatusRefreshLoopHandle
-    | undefined;
   let cockpitProvider:
     | import('./cockpit/GaugeCockpitViewProvider').GaugeCockpitViewProvider
     | undefined;
-  let cockpitBuildPromise: Promise<void> | undefined;
-  // The live Codex retention gate (one per loop
-  // lifetime). Held so the rule-id/boolean-only Cockpit Diagnostics command can
-  // read its sanitized snapshot. Reassigned on every (re)build.
-  let codexRetentionGate:
-    | import('./cockpit/CodexProbeRetentionGate').CodexProbeRetentionGate
-    | undefined;
+  // One per session, shared by every loop: a replaced loop's late events cannot
+  // overwrite the attempt of the loop that replaced it.
+  const codexProbeAttempts = createCodexProbeAttemptRecorder({ now: () => new Date() });
 
   // Snapshot the cockpit-sensitive config so the loop is rebuilt on change of any
   // of these (the supervisor-rebuild-on-config-change precedent above).
@@ -174,35 +145,43 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
     'tokenGauge.display.cards.codex.visible',
   ] as const satisfies readonly (keyof EffectiveConfig)[];
 
-  async function buildCockpitLoop(): Promise<void> {
+  // Every card set reaches the view and the status bar through
+  // postCockpitCards, so this follows what is published, never retention.
+  let codexValuePublished = false;
+
+  function postCockpitCards(cards: GaugeCardViewModel[]): void {
+    codexValuePublished = cardsCarryCodexValue(cards);
+    cockpitProvider?.setLatestViewModels(cards);
+    // The status bar mirrors the native cockpit cards (Claude
+    // session gauge + risk color) and focuses the cockpit on click — never
+    // the legacy log-derived surface.
+    const bar = getOrBuildStatusBar();
+    bar.updateFromCockpit(cards);
+    lastStatusBarText = bar.text;
+  }
+
+  // All the asynchronous setup, with the settings read once it is done; the
+  // returned factory builds (and thereby starts) the loop synchronously.
+  async function prepareCockpitRuntime(): Promise<(() => CockpitRuntime) | undefined> {
     if (cockpitProvider === undefined) {
-      return;
+      return undefined;
     }
-    const provider = cockpitProvider;
     const [
-      { createNativeStatusRefreshLoop },
       {
         gatherNativeCockpitCandidates,
         resolveStatuslineSnapshotPath,
         MAX_SNAPSHOT_FILES,
         SNAPSHOT_FILE_PATTERN,
       },
-      { createClaudeSnapshotStabilityGate },
-      { createCodexProbeRetentionGate },
-      { createCockpitStabilizationPass },
-      { probeCodexNativeStatusGated },
-      { CodexAppServerProbe },
+      { createCockpitRuntime },
+      { createCodexProbeRun },
       { homedir },
       { join },
       { readFileSync, readdirSync, statSync },
     ] = await Promise.all([
-      import('./cockpit/NativeStatusRefreshLoop.js'),
       import('./cockpit/gatherNativeCockpitCandidates.js'),
-      import('./cockpit/ClaudeSnapshotStabilityGate.js'),
-      import('./cockpit/CodexProbeRetentionGate.js'),
-      import('./cockpit/CockpitStabilizationPass.js'),
-      import('./adapters/codex/CodexStatusSource.js'),
-      import('./adapters/codex/CodexAppServerProbe.js'),
+      import('./cockpit/CockpitRuntime.js'),
+      import('./adapters/codex/codexProbeRun.js'),
       import('node:os'),
       import('node:path'),
       import('node:fs'),
@@ -232,231 +211,94 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
       : undefined;
     const statsCachePath = join(homedir(), '.claude', 'stats-cache.json');
 
-    // A per-loop-lifetime stability gate sits between the
-    // gatherer and the builder. It holds the last-accepted Claude statusLine
-    // value per reset window (never lowered without a newer reset) and degrades to
-    // `snapshot_writer_collision` when competing sessions overwrite one shared
-    // snapshot file — so the gauge never silently reverts/flaps. A fresh
-    // instance is built here on every (re)build, resetting its memory on
-    // config-change as required.
-    const stabilityGate = createClaudeSnapshotStabilityGate({
-      now: () => new Date(),
-      // A rejected lower in-window usage records a
-      // rule-id-only diagnostic (no raw values/ids/paths cross). Stamp the fixed
-      // status/severity the sanitized sink requires.
-      diagnostics: {
-        record: ({ ruleId }) => diagnostics.record({ ruleId, status: 'held', severity: 'info' }),
-      },
-    });
-    const gatherCandidates = async () =>
-      stabilityGate.step(
-        gatherNativeCockpitCandidates({
-          claudeVisible: cardVisibility.claude,
-          codexVisible: cardVisibility.codex,
-          statuslineSnapshotPath: statuslinePath,
-          statsCachePath,
-          hasher,
-          now: () => new Date(),
-          readFile: (p) => readFileSync(p, 'utf8'),
-          // Per-session directory mode: the SAME setting may point at a
-          // TokenGauge-owned snapshot directory (one file per session). The
-          // lister reads ONLY that directory, non-recursively, pattern-filters
-          // the hash-derived names BEFORE stat'ing, and caps the count — no
-          // broad scanning by construction. A missing/unreadable path is
-          // simply "not a directory" (single-file mode decides the rest).
-          isDirectory: (p) => {
-            try {
-              return statSync(p).isDirectory();
-            } catch {
-              return false;
-            }
-          },
-          listDir: (p) => {
-            const out: Array<{ name: string; mtimeMs: number }> = [];
-            for (const name of readdirSync(p)) {
-              if (!SNAPSHOT_FILE_PATTERN.test(name)) continue;
-              if (out.length >= MAX_SNAPSHOT_FILES) break;
+    return () =>
+      createCockpitRuntime({
+        snapshotPaths: statuslinePath !== undefined ? [statuslinePath] : [],
+        configuredAgents: visibleAgents,
+        gather: () =>
+          gatherNativeCockpitCandidates({
+            claudeVisible: cardVisibility.claude,
+            codexVisible: cardVisibility.codex,
+            statuslineSnapshotPath: statuslinePath,
+            statsCachePath,
+            hasher,
+            now: () => new Date(),
+            readFile: (p) => readFileSync(p, 'utf8'),
+            // Per-session directory mode: the SAME setting may point at a
+            // TokenGauge-owned snapshot directory (one file per session). The
+            // lister reads ONLY that directory, non-recursively, pattern-filters
+            // the hash-derived names BEFORE stat'ing, and caps the count — no
+            // broad scanning by construction. A missing/unreadable path is
+            // simply "not a directory" (single-file mode decides the rest).
+            isDirectory: (p) => {
               try {
-                const st = statSync(join(p, name));
-                if (st.isFile()) out.push({ name, mtimeMs: st.mtimeMs });
+                return statSync(p).isDirectory();
               } catch {
-                // per-file races (deleted mid-list) fail closed for that file
+                return false;
               }
-            }
-            return out;
-          },
-          join,
+            },
+            listDir: (p) => {
+              const out: Array<{ name: string; mtimeMs: number }> = [];
+              for (const name of readdirSync(p)) {
+                if (!SNAPSHOT_FILE_PATTERN.test(name)) continue;
+                if (out.length >= MAX_SNAPSHOT_FILES) break;
+                try {
+                  const st = statSync(join(p, name));
+                  if (st.isFile()) out.push({ name, mtimeMs: st.mtimeMs });
+                } catch {
+                  // per-file races (deleted mid-list) fail closed for that file
+                }
+              }
+              return out;
+            },
+            join,
+            diagnostics,
+            codexProbeEnabled: cockpitProbeEnabled,
+          }),
+        // The gated Codex probe: when cockpitProbeEnabled is false the loop NEVER
+        // invokes runProbe — provably zero spawn — and the codex card resolves to
+        // codex_probe_disabled. Every spawn attempt is counted so the
+        // default-profile test can assert zero spawns.
+        runProbe: createCodexProbeRun({
+          probeEnabled: () => cockpitProbeEnabled,
+          extensionVersion: context.extension?.packageJSON?.version ?? '0.0.0',
+          homedir,
+          now: () => new Date(),
           diagnostics,
-          codexProbeEnabled: cockpitProbeEnabled,
+          onSpawnAttempt: () => {
+            cockpitCodexSpawnCount += 1;
+          },
+          recorder: codexProbeAttempts,
         }),
-      );
-
-    // A per-loop-lifetime Codex
-    // retention gate, applied as a PER-TICK candidate-list transform via the loop's
-    // transformCandidates seam (below) — NOT inside runProbe. After a VALID Codex
-    // probe, a later miss / no-probe poll tick RETAINS the last-known degraded Codex
-    // card (precise reason) rather than reverting to "No data source configured".
-    // On a no-probe poll tick before any valid result, with the probe ENABLED, it
-    // injects an honest codex_probe_pending card (never no_source); when disabled it
-    // injects nothing (the gatherer's codex_probe_disabled stands). Fresh instance
-    // per (re)build → resets retention on config-change. No spawn, no log read.
-    // The gate takes an injected clock so it can keep a card
-    // FRESH across the intervening no-probe poll ticks within CODEX_FRESH_TTL_MS
-    // (a no-probe tick is "no sample due yet", not a failure) and only mark it
-    // stale/degraded once the probe is overdue beyond the TTL.
-    codexRetentionGate = createCodexProbeRetentionGate({
-      probeEnabled: cockpitProbeEnabled,
-      now: () => new Date(),
-    });
-    const retentionGate = codexRetentionGate;
-
-    // The SINGLE post-merge cockpit
-    // stabilization pass. It runs LAST in the transform chain — AFTER the Claude
-    // stability gate (inside gatherCandidates), the probe merge, and the Codex
-    // retention gate — and BEFORE buildViewModels. It (1) detects a rate-limit
-    // window whose resetsAt has passed by the single render clock with no fresher
-    // native sample and drops the expired value, surfacing
-    // native_window_reset_pending (never the stale used%, never fresh, never risk);
-    // and (2) arbitrates the final per-card reason via the one deterministic
-    // COCKPIT_REASON_PRIORITY so the reason is decided ONCE rather than by whichever
-    // upstream gate wrote last. Pure (injected clock); fresh instance per (re)build
-    // → resets on config-change. No spawn, no log read.
-    const stabilizationPass = createCockpitStabilizationPass({ now: () => new Date() });
-
-    // The gated Codex probe: when probeEnabled is
-    // false the loop NEVER invokes runProbe — provably zero spawn — and the codex
-    // card resolves to codex_probe_disabled. When enabled, runProbe constructs the
-    // real app-server probe behind the consent gate. The runner records each spawn
-    // attempt so the default-profile test can assert zero spawns.
-    const runProbe = async () => {
-      // Record the ATTEMPT immediately so Cockpit Diagnostics shows
-      // a probe is in flight even while the (up to 15s) exchange is pending — it is
-      // overwritten with the precise final stage when probeCodexNativeStatusGated
-      // resolves. runProbe is only reached when the probe is effectively enabled.
-      cockpitCodexLastProbeStage = 'spawn_attempted';
-      cockpitCodexLastProbeIoStage = 'none';
-      cockpitCodexLastProbeSawStderr = false;
-      cockpitCodexLastProbeStdoutChunks = 0;
-      cockpitCodexLastProbeExitBucket = 'none';
-      cockpitCodexCliResolver = 'not_found';
-      cockpitCodexCliResolverStage = 'nvm_not_found';
-      const codexProbeCwd = homedir();
-      cockpitCodexProbeCwdLabel = labelCodexProbeCwd(codexProbeCwd, homedir());
-      const result = await probeCodexNativeStatusGated({
         probeEnabled: cockpitProbeEnabled,
-        probe: cockpitProbeEnabled
-          ? new CodexAppServerProbe({
-              runner: async (request) => {
-                cockpitCodexSpawnCount += 1;
-                const { spawnCodexAppServerExchange } = await import(
-                  './adapters/codex/spawnCodexAppServer.js'
-                );
-                const runResult = await spawnCodexAppServerExchange(request);
-                cockpitCodexCliResolver = runResult.cliResolver ?? 'not_found';
-                cockpitCodexCliResolverStage = runResult.cliResolverStage ?? 'nvm_not_found';
-                return runResult;
-              },
-              extensionVersion: context.extension?.packageJSON?.version ?? '0.0.0',
-              diagnostics,
-              // Spawn from a STABLE cwd (the user's home, where
-              // ~/.codex lives) rather than the ext host's unpredictable default —
-              // codex app-server startup can be cwd-sensitive (the repro ran from a
-              // real dir and worked).
-              cwd: codexProbeCwd,
-            })
-          : undefined,
+        pollIntervalSeconds: ((): number => {
+          // Mirrors the manifest default (15); the loop additionally clamps to
+          // its 10-15s file-poll bounds, so a bad type can never widen the cadence.
+          const raw = snapshot['tokenGauge.pollIntervalSeconds'];
+          return typeof raw === 'number' ? raw : 15;
+        })(),
+        post: (viewModels) => {
+          postCockpitCards(viewModels);
+        },
+        diagnostics,
         now: () => new Date(),
       });
-      // Capture the sanitized stage + I/O markers for Cockpit
-      // Diagnostics (closed-set labels + a boolean; never raw output).
-      cockpitCodexLastProbeStage = result.stage;
-      cockpitCodexLastProbeIoStage = result.ioStage;
-      cockpitCodexLastProbeSawStderr = result.sawStderr;
-      cockpitCodexLastProbeStdoutChunks = result.stdoutChunks;
-      cockpitCodexLastProbeExitBucket = result.exitBucket;
+  }
 
-      // RunProbe produces ONLY the raw probe outcome — the fresh valid
-      // codex_status_snapshot candidate, or an unknown-tier blocker carrying the
-      // exact unavailable reason. The retention gate is NO LONGER applied here; it
-      // runs once per tick on the merged candidate set via transformCandidates so
-      // retention also covers the no-probe poll ticks. A blocker has
-      // no session/weekly → never competes for a value; the gate / builder read
-      // unavailableReason for the honest card.
-      const emission: import('./core/cockpit/SourcePriorityResolver.js').SourceCandidate = result.ok
-        ? { ...result.candidate, producedAtMs: Date.now() }
-        : {
-            sourceTier: 'unknown',
-            producedAtMs: Date.now(),
-            scope: result.blocked.scope,
-            unavailableReason: result.blocked.unavailableReason,
-          };
-      return [emission];
-    };
-
-    cockpitLoop?.dispose();
-    cockpitLoop = createNativeStatusRefreshLoop({
-      snapshotPaths: statuslinePath !== undefined ? [statuslinePath] : [],
-      configuredAgents: visibleAgents,
-      gatherCandidates,
-      runProbe,
-      probeEnabled: cockpitProbeEnabled,
-      // Apply the Codex retention gate on EVERY tick (probe
-      // and no-probe alike) after the probe merge and before the build, so the
-      // Codex card never flickers to "No data source configured" on the no-probe
-      // poll ticks. In-memory only — no spawn (the spawn stays gated in runProbe).
-      // The single stabilization pass runs LAST (reset-expiry +
-      // deterministic reason arbitration) so the final per-card state is decided
-      // once, after every gate. Also in-memory only — no spawn, no log read.
-      // One instant for evidence and visibility, or a clock step could show stale values as fresh.
-      transformCandidates: (merged, context) =>
-        stabilizationPass.step(
-          retentionGate.step(stabilityGate.settle(merged, context.evaluatedAtMs), {
-            resetRetainedProbeState: context.manualProbeRefresh,
-          }),
-          context.evaluatedAtMs,
-        ),
-      pollIntervalSeconds: ((): number => {
-        // Mirrors the manifest default (15); the loop additionally clamps to
-        // its 10-15s file-poll bounds, so a bad type can never widen the cadence.
-        const raw = snapshot['tokenGauge.pollIntervalSeconds'];
-        return typeof raw === 'number' ? raw : 15;
-      })(),
-      post: (viewModels) => {
-        provider.setLatestViewModels(viewModels);
-        // The status bar mirrors the native cockpit cards (Claude
-        // session gauge + risk color) and focuses the cockpit on click — never
-        // the legacy log-derived surface.
-        const bar = getOrBuildStatusBar();
-        bar.updateFromCockpit(viewModels);
-        lastStatusBarText = bar.text;
-      },
+  // The view's first resolution (or a command) builds the loop once;
+  // createNativeStatusRefreshLoop runs an immediate refresh('poll') so the cards
+  // paint with no command and zero spawns by default. A cockpit setting change
+  // stops the old loop at once and rebuilds; a failed setup is retried by the
+  // next caller with the then-current settings.
+  const cockpitLifecycle = createCockpitLoopLifecycle<CockpitRuntime>({
+    prepare: prepareCockpitRuntime,
+    ...createInterimCardHandlers({
+      readSettings: () => cfg.snapshot(),
+      post: postCockpitCards,
       diagnostics,
-    });
-  }
-
-  // Memoized first build: the view's FIRST resolution (or the manual command)
-  // triggers exactly one build. createNativeStatusRefreshLoop runs an immediate
-  // refresh('poll') internally so the cards paint glanceably with no command and
-  // zero spawns by default ("open VS Code → immediately see").
-  async function ensureCockpitLoop(): Promise<void> {
-    if (cockpitLoop !== undefined) {
-      return;
-    }
-    cockpitBuildPromise ??= buildCockpitLoop();
-    await cockpitBuildPromise;
-  }
-
-  function rebuildCockpitLoop(): void {
-    cockpitBuildPromise = buildCockpitLoop();
-    void cockpitBuildPromise.catch((error: unknown) => {
-      diagnostics.record({
-        ruleId: 'cockpit-rebuild-failed',
-        status: 'error',
-        severity: 'error',
-        details: { phase: 'settings-rebuild', code: classifyActivationFailure(error) },
-      });
-    });
-  }
+      now: () => new Date(),
+    }),
+  });
 
   // The scope that supplies the EFFECTIVE Codex probe value, shared
   // by Configure Cockpit and the cockpit one-click CTA so both route to the scope
@@ -473,8 +315,8 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
 
   cockpitProvider = registerGaugeCockpitViewProvider(context, {
     requestRefresh: async (): Promise<void> => {
-      await ensureCockpitLoop();
-      await cockpitLoop?.refresh('manual');
+      const runtime = await cockpitLifecycle.ensure();
+      await runtime?.loop.refresh('manual');
     },
     diagnostics,
     // Plumb the NON-SENSITIVE display setting to
@@ -495,7 +337,7 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
       notifyCommandResult('info', message);
     },
   });
-  context.subscriptions.push({ dispose: () => cockpitLoop?.dispose() });
+  context.subscriptions.push({ dispose: () => cockpitLifecycle.dispose() });
 
   // A clear native primary that reveals the cockpit view. VS Code
   // auto-provides `<viewId>.focus`; this command gives the palette a discoverable
@@ -504,14 +346,14 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
   context.subscriptions.push(
     vscode.commands.registerCommand('tokenGauge.openCockpit', async () => {
       await vscode.commands.executeCommand('tokenGauge.views.cockpit.focus');
-      await ensureCockpitLoop();
+      await cockpitLifecycle.ensure();
     }),
   );
 
   context.subscriptions.push(
     vscode.commands.registerCommand('tokenGauge.refreshNativeStatus', async () => {
-      await ensureCockpitLoop();
-      await cockpitLoop?.refresh('manual');
+      const runtime = await cockpitLifecycle.ensure();
+      await runtime?.loop.refresh('manual');
     }),
   );
 
@@ -523,16 +365,22 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
   // rule-id-only summary document.
   context.subscriptions.push(
     vscode.commands.registerCommand('tokenGauge.cockpitDiagnostics', async () => {
-      await ensureCockpitLoop();
-      const loopSnap = cockpitLoop?.diagnosticsSnapshot();
+      // A failed setup is already recorded; the report still opens, with the
+      // loop lines at their not-built values.
+      const runtime = await cockpitLifecycle.ensure().catch(() => undefined);
+      const loopSnap = runtime?.loop.diagnosticsSnapshot();
       const viewSnap = cockpitProvider?.diagnosticsSnapshot();
       // Rule-id/boolean-only Codex retention fields.
-      const codexSnap = codexRetentionGate?.diagnosticsSnapshot();
+      const codexSnap = runtime?.codexRetention.diagnosticsSnapshot();
       // Which SCOPE supplies the EFFECTIVE Codex probe value,
       // so a User-vs-Workspace/Folder override (why a tester sees "off" in User
       // settings yet the probe runs) is diagnosable. Scope LABEL only — never the
       // raw value, a path, an account, or a session id.
       const codexProbeScope = codexProbeScopeOf();
+      const codexAttempt = codexProbeAttempts.snapshot();
+      const { codexRetentionDiagnosticsLines } = await import(
+        './cockpit/CodexProbeRetentionGate.js'
+      );
       diagnostics.record({
         ruleId: 'cockpit-diagnostics',
         status: loopSnap?.lastRefreshRuleId ?? 'cockpit-refresh-pending',
@@ -548,15 +396,16 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
           viewVisible: viewSnap?.visible ?? false,
           codexProbeEnabled: codexSnap?.probeEnabled ?? false,
           codexProbeEffectiveScope: codexProbeScope,
-          codexProbeLastStage: cockpitCodexLastProbeStage,
-          codexProbeLastIoStage: cockpitCodexLastProbeIoStage,
-          codexProbeSawStderr: cockpitCodexLastProbeSawStderr,
-          codexProbeStdoutChunks: cockpitCodexLastProbeStdoutChunks,
-          codexProbeExitBucket: cockpitCodexLastProbeExitBucket,
-          codexProbeCwd: cockpitCodexProbeCwdLabel,
-          codexCliResolver: cockpitCodexCliResolver,
-          codexCliResolverStage: cockpitCodexCliResolverStage,
-          codexHasLastKnownValid: codexSnap?.hasLastKnownValid ?? false,
+          codexProbeLastStage: codexAttempt.stage,
+          codexProbeLastIoStage: codexAttempt.ioStage,
+          codexProbeSawStderr: codexAttempt.sawStderr,
+          codexProbeStdoutChunks: codexAttempt.stdoutChunks,
+          codexProbeExitBucket: codexAttempt.exitBucket,
+          codexProbeCwd: codexAttempt.cwdLabel,
+          codexCliResolver: codexAttempt.cliResolver,
+          codexCliResolverStage: codexAttempt.cliResolverStage,
+          codexValueRetainedInternally: codexSnap?.hasLastKnownValid ?? false,
+          codexValuePublished,
           codexRetentionStep: codexSnap?.lastStepRuleId ?? 'codex_retention_idle',
           codexRetentionReason: codexSnap?.lastAppliedReason ?? 'none',
           // The Codex freshness clarity block. Bucketed
@@ -585,22 +434,11 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
         `- claude card visible: ${cfg.snapshot()['tokenGauge.display.cards.claude.visible'] === true}`,
         `- codex card visible: ${cfg.snapshot()['tokenGauge.display.cards.codex.visible'] === true}`,
         `- codex probe effective scope: ${codexProbeScope}`,
-        `- codex probe last stage: ${cockpitCodexLastProbeStage}`,
-        `- codex probe io stage: ${cockpitCodexLastProbeIoStage}`,
-        `- codex probe stderr seen: ${cockpitCodexLastProbeSawStderr}`,
-        `- codex probe stdout chunks: ${cockpitCodexLastProbeStdoutChunks}`,
-        `- codex probe child exit: ${cockpitCodexLastProbeExitBucket}`,
-        `- codex probe cwd: ${cockpitCodexProbeCwdLabel}`,
-        `- codex cli resolver: ${cockpitCodexCliResolver}`,
-        `- codex cli resolver stage: ${cockpitCodexCliResolverStage}`,
+        ...codexProbeDiagnosticsLines(codexAttempt),
         `- codex probe env: HOME=${process.env.HOME !== undefined} XDG_RUNTIME_DIR=${process.env.XDG_RUNTIME_DIR !== undefined} LANG=${process.env.LANG !== undefined} SHELL=${process.env.SHELL !== undefined} PATH=${(process.env.PATH ?? '').length > 0}`,
         `- cockpit view resolved: ${viewSnap?.resolved ?? false}`,
         `- cockpit view visible: ${viewSnap?.visible ?? false}`,
-        // Codex retention gate — rule-id/boolean only.
-        `- codex retention probe enabled: ${codexSnap?.probeEnabled ?? false}`,
-        `- codex last-known value held: ${codexSnap?.hasLastKnownValid ?? false}`,
-        `- codex retention last step: ${codexSnap?.lastStepRuleId ?? 'codex_retention_idle'}`,
-        `- codex retention last reason: ${codexSnap?.lastAppliedReason ?? 'none'}`,
+        ...codexRetentionDiagnosticsLines(codexSnap, codexValuePublished),
         // Codex freshness clarity — decide a card-vs-
         // inline-statusline mismatch (probe lag / retained / stale / wrong window /
         // rejected-lower) WITHOUT scraping. Bucketed age / closed enums / booleans.
@@ -651,10 +489,11 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
     }),
   );
 
-  // Rebuild the loop when any cockpit-sensitive key changes (probe consent,
-  // snapshot path, poll cadence, card visibility) — the supervisor-rebuild
-  // precedent. Only rebuilds once the loop has actually been built (a config
-  // change before first reveal leaves the lazy build to pick up the new values).
+  // Any cockpit-sensitive key change (probe consent, snapshot path, poll
+  // cadence, card visibility) stops the old loop in this turn, before its
+  // replacement is prepared, so withdrawn consent never waits on a rebuild. A
+  // rebuild follows whenever a build was ever requested, also during or after a
+  // failed first one.
   let lastCockpitInputs: Record<string, unknown> = Object.fromEntries(
     COCKPIT_SENSITIVE_KEYS.map((key) => [key, cfg.snapshot()[key]]),
   );
@@ -667,8 +506,8 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
         (key) => nextInputs[key] !== lastCockpitInputs[key],
       );
       lastCockpitInputs = nextInputs;
-      if (changed && cockpitLoop !== undefined) {
-        rebuildCockpitLoop();
+      if (changed) {
+        cockpitLifecycle.settingsChanged();
       }
     }),
   );
@@ -770,15 +609,10 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
                 .getConfiguration('tokenGauge')
                 .inspect<boolean>('providers.codex.nativeStatusProbe'),
             codexProbeState: () => ({
-              loop: cockpitLoop?.diagnosticsSnapshot(),
-              retention: codexRetentionGate?.diagnosticsSnapshot(),
-              lastProbeStage: cockpitCodexLastProbeStage,
-              lastProbeIoStage: cockpitCodexLastProbeIoStage,
-              sawStderr: cockpitCodexLastProbeSawStderr,
-              stdoutChunks: cockpitCodexLastProbeStdoutChunks,
-              exitBucket: cockpitCodexLastProbeExitBucket,
-              cliResolver: cockpitCodexCliResolver,
-              cliResolverStage: cockpitCodexCliResolverStage,
+              loop: cockpitLifecycle.current()?.loop.diagnosticsSnapshot(),
+              retention: cockpitLifecycle.current()?.codexRetention.diagnosticsSnapshot(),
+              valuePublished: codexValuePublished,
+              attempt: codexProbeAttempts.snapshot(),
             }),
             now: () => new Date(),
             homedir,
@@ -927,7 +761,7 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
   // returns. Failures route through the diagnostics seam.
   getOrBuildStatusBar();
   setTimeout(() => {
-    void ensureCockpitLoop().catch((error: unknown) => {
+    void cockpitLifecycle.ensure().catch((error: unknown) => {
       diagnostics.record({
         ruleId: 'cockpit-deferred-build-failed',
         status: 'error',
@@ -966,8 +800,8 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
       GaugeCockpitViewProviderClass.testState(),
     codexProbeSpawnCountForTest: (): number => cockpitCodexSpawnCount,
     refreshCockpitForTest: async (): Promise<void> => {
-      await ensureCockpitLoop();
-      await cockpitLoop?.refresh('manual');
+      const runtime = await cockpitLifecycle.ensure();
+      await runtime?.loop.refresh('manual');
     },
     resolveCockpitViewForTest: async (): Promise<void> => {
       // Drive the genuine provider.resolveWebviewView with a minimal visible
@@ -993,8 +827,8 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
         {} as vscode.WebviewViewResolveContext,
         {} as vscode.CancellationToken,
       );
-      await ensureCockpitLoop();
-      await cockpitLoop?.refresh('manual');
+      const runtime = await cockpitLifecycle.ensure();
+      await runtime?.loop.refresh('manual');
     },
   };
 }

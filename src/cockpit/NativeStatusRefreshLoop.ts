@@ -88,7 +88,12 @@ export interface NativeStatusRefreshLoopOptions {
   // to merge, or an empty array on disabled/failure (the codex card then
   // resolves to its honest unavailable reason via the builder's empty state).
   // The loop owns the consent + cadence gating; the spawn lives behind this seam.
-  runProbe?(): Promise<readonly SourceCandidate[]>;
+  // `signal` lives as long as the loop and aborts on dispose(). Disposal is
+  // how a disabled probe, a hidden Codex card, a settings rebuild, and
+  // deactivation all reach an in-flight probe, which must then stop
+  // (CodexAppServerProbe.run). A rejection after the abort is expected and is
+  // dropped, like any probe failure.
+  runProbe?(signal: AbortSignal): Promise<readonly SourceCandidate[]>;
   // Effective Codex probe permission after user opt-in and card-visibility
   // gates. When false, runProbe is NEVER invoked — provably zero spawn, manual
   // included.
@@ -114,6 +119,7 @@ export interface NativeStatusRefreshLoopOptions {
   readonly post?: (viewModels: GaugeCardViewModel[]) => void;
   readonly diagnostics?: CockpitRefreshDiagnosticsLike;
   readonly now?: () => Date;
+  readonly monotonicNowMs?: () => number;
   readonly setIntervalFn?: (fn: () => void, ms: number) => unknown;
   readonly clearIntervalFn?: (handle: unknown) => void;
   readonly debounceMs?: number;
@@ -176,6 +182,7 @@ export function createNativeStatusRefreshLoop(
   const statFile = options.statFile ?? defaultStatFile;
   const buildViewModels = options.buildViewModels ?? defaultBuildViewModels;
   const now = options.now ?? ((): Date => new Date());
+  const monotonicNowMs = options.monotonicNowMs ?? ((): number => performance.now());
   const setIntervalFn =
     options.setIntervalFn ?? ((fn: () => void, ms: number): unknown => setInterval(fn, ms));
   const clearIntervalFn =
@@ -187,10 +194,16 @@ export function createNativeStatusRefreshLoop(
   let intervalHandle: unknown;
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
+  // Aborted by dispose() so an in-flight probe stops instead of finishing for
+  // a loop whose configuration is obsolete. One per loop lifetime: refreshes
+  // are serialized, so at most one probe holds it at a time.
+  const lifetime = new AbortController();
   // Serialize refresh executions on a promise chain (ClaudeCodeAdapter pattern)
   // so overlapping triggers never interleave their gather/build/post.
   let refreshChain: Promise<void> = Promise.resolve();
-  let lastProbeAt = 0;
+  // The floor uses elapsed time so a wall-clock step can neither suspend nor speed
+  // up background probing; evidence and reset windows stay on the wall clock.
+  let lastProbeAt: number | undefined;
   // A newly-created enabled loop represents activation/rebuild/opt-in. Its
   // first refresh must perform a fresh Codex probe and must not inherit a
   // previous process-local cadence floor.
@@ -224,7 +237,7 @@ export function createNativeStatusRefreshLoop(
     if (!options.probeEnabled || options.runProbe === undefined) return false;
     if (trigger === 'manual') return true;
     if (forceProbeOnNextEnabledRefresh) return true;
-    return now().getTime() - lastProbeAt >= PROBE_MIN_INTERVAL_MS;
+    return lastProbeAt === undefined || monotonicNowMs() - lastProbeAt >= PROBE_MIN_INTERVAL_MS;
   }
 
   // TOTAL by construction: this function must NEVER reject
@@ -259,10 +272,10 @@ export function createNativeStatusRefreshLoop(
       manualRefreshForcedProbe = willProbe;
     }
     if (willProbe && options.runProbe !== undefined) {
-      lastProbeAt = now().getTime();
+      lastProbeAt = monotonicNowMs();
       forceProbeOnNextEnabledRefresh = false;
       try {
-        probeCandidates = await options.runProbe();
+        probeCandidates = await options.runProbe(lifetime.signal);
       } catch {
         // A probe failure contributes no candidate; the codex card resolves to
         // its honest unavailable reason via the builder's empty-state path. This
@@ -404,6 +417,7 @@ export function createNativeStatusRefreshLoop(
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      lifetime.abort();
       if (debounceTimer !== undefined) {
         clearTimeout(debounceTimer);
         debounceTimer = undefined;
