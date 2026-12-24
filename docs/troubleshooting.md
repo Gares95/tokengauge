@@ -90,9 +90,10 @@ a fallback.
 A Workspace or Folder setting can override your User setting. Run **TokenGauge:
 Run Source Doctor** and check the probe's effective scope; **TokenGauge:
 Configure Cockpit** routes you to the scope that actually controls the value.
-In WSL, Remote-SSH, or Dev Container windows, also check Remote settings; local
-desktop User settings are for local windows and may not affect the remote
-extension host, which reads that remote's own settings files.
+In WSL, Remote-SSH, or Dev Container windows, also check Remote settings:
+VS Code applies your local User settings in a remote window unless Remote or
+Workspace settings override them, and Source Doctor reports such a value as
+`user or remote`.
 
 **Claude card temporarily unavailable after sleep or network loss:**
 

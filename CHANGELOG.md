@@ -14,6 +14,12 @@ to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
   badges, and setup messages still show; the status bar hover still names the
   reporting agent; diagnostics and the privacy and accuracy documentation are
   unchanged.
+- Added `tokenGauge.claude.statuslineSnapshotPathPerMachine`, the Claude
+  snapshot path for this machine only. **TokenGauge: Set Up Claude statusLine**
+  now writes this setting, which VS Code keeps separately for the local machine
+  and for each WSL, Remote-SSH or Dev Container remote. At each settings level it
+  takes precedence over `tokenGauge.claude.statuslineSnapshotPath`; a Workspace
+  or Folder value still wins over a User or Remote value.
 
 ### Changed
 
@@ -35,6 +41,25 @@ to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
   `28.000000000000004% 5h · 14.000000000000002% wk`. It rounds the same way the
   cockpit card and status bar do, so all three show the same number. The
   snapshot still stores each value exactly as Claude Code reported it.
+- Running **TokenGauge: Set Up Claude statusLine** in one environment, for
+  example native Windows, no longer overwrites the snapshot path another
+  environment uses, for example WSL, which inherits your local User settings.
+  Existing `tokenGauge.claude.statuslineSnapshotPath` values keep working with no
+  migration.
+- The setup report now says the writer's syntax was checked with VS Code's
+  built-in Node runtime. It no longer claims a `node --check` or PATH check of
+  the `node` Claude Code will use.
+- When the Claude snapshot is missing and its configured path has another
+  operating system's form, the Source Doctor now says so, without showing the
+  path. In remote windows it labels a user-level setting "user or remote", since
+  VS Code cannot tell which of the two supplied it, and it names which snapshot
+  path setting applies.
+- An error reply from the Codex app-server, such as a rejected sign-in, is now
+  reported as a failed check instead of an app-server format change. No part of
+  the error is shown or kept.
+- Corrected the Windows and WSL setup guidance: how local User and Remote
+  settings apply, quoting Windows paths in `statusLine.command`, and saving only
+  the writer body in PowerShell.
 
 ### Security
 
@@ -49,7 +74,8 @@ to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
   [docs/claude-statusline-writer.md](docs/claude-statusline-writer.md).
 - If you use directory mode (`--dir`) or keep the writer at a custom path,
   replace the writer file by hand instead. Re-running the setup command points
-  `tokenGauge.claude.statuslineSnapshotPath` back at the single snapshot file.
+  `tokenGauge.claude.statuslineSnapshotPathPerMachine` back at the single
+  snapshot file.
 
 ## [0.0.5] - 2026-09-04
 

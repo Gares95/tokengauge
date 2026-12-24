@@ -4,7 +4,8 @@ The script that feeds TokenGauge's Claude card, and how to create it by hand.
 
 > **You usually do not need this page.** Run **TokenGauge: Set Up Claude statusLine**
 > from the Command Palette (`Ctrl+Shift+P`, or `Cmd+Shift+P` on macOS) and it writes
-> this exact file for you, validates it, and sets the snapshot path. See
+> this exact file for you, checks its syntax with VS Code's built-in Node runtime,
+> and sets this machine's snapshot path. See
 > [Claude Code setup](../README.md#claude-code-setup) in the README.
 >
 > This page exists for two reasons: to create the writer yourself, on a custom
@@ -57,7 +58,7 @@ inside the extension, so writer fixes reach you only when you replace that copy:
 - If you use directory mode (`--dir`) or keep the writer at a custom path,
   replace the file your `statusLine.command` runs with the body below, then run
   `node --check` on it. Re-running the setup command in that case points
-  `tokenGauge.claude.statuslineSnapshotPath` back at the single snapshot file,
+  `tokenGauge.claude.statuslineSnapshotPathPerMachine` back at the single snapshot file,
   which no longer matches your `--dir` command.
 
 Your `statusLine.command` stays the same either way.
@@ -332,28 +333,33 @@ path with `node`.
 ## PowerShell
 
 The writer body is the same on every platform, so this page carries it once, in
-the block above. On Windows, copy that block, then run this in PowerShell to save
-and verify it. `Get-Clipboard` writes exactly what you copied, so there is no
-second copy of the writer to drift out of step with the first.
+the block above. On Windows, copy only the writer body from that block, from the
+first `import` line to the final `}`, not the shell lines around it. Then run
+this in PowerShell to save and verify it, so there is no second copy of the
+writer to drift out of step with the first. Windows PowerShell 5.1
+`Set-Content -Encoding utf8` adds a byte-order mark and CRLF line endings; Node
+accepts both.
 
 ```powershell
 $writer = Join-Path $HOME ".tokengauge\claude\claude-statusline-writer.mjs"
 New-Item -ItemType Directory -Force -Path (Split-Path $writer) | Out-Null
 
-# copy the writer block above first, then:
+# copy the writer body above first (first import line to final }), then:
 Get-Clipboard | Set-Content -Path $writer -Encoding utf8
 
 node --check $writer
 (Resolve-Path $writer).Path
 ```
 
-If `node --check` reports an error, the clipboard did not capture the whole
-block; copy it again from the first `import` line to the final `}` and re-run.
+If `node --check` reports an error, the clipboard did not capture exactly the
+writer body; copy it again from the first `import` line to the final `}` and
+re-run.
 You can also paste the block into the file with any editor, saving as UTF-8.
 
 Use the absolute path printed by `Resolve-Path` in Claude Code's
 `statusLine.command`. A local Windows path can be written with forward slashes
-in JSON, for example `C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs`.
+in JSON; quote it, as the setup command does, for example
+`node "C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs"`.
 
 A fuller Windows walkthrough, with screenshots, lives in the
 [Windows (PowerShell) setup guide](setup/windows.md).

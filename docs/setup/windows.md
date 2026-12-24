@@ -25,13 +25,15 @@ and Cockpit Diagnostics.
 ## 1. Create the writer
 
 > **Fastest route:** run **TokenGauge: Set Up Claude statusLine** from the VS Code
-> Command Palette (`Ctrl+Shift+P`, or `Cmd+Shift+P` on macOS) instead. It writes the same writer file, validates it, and sets
-> the User-scope snapshot path for the extension host where the command runs,
-> leaving you only the `statusLine` line to add to your own Claude settings.
-> Workspace overrides can still win, so check Settings or Diagnostics if the
-> card stays empty. Run it from a VS Code
-> window attached to Windows (a local window, not Remote), so the file lands on that side. The steps below are the
-> manual equivalent.
+> Command Palette (`Ctrl+Shift+P`, or `Cmd+Shift+P` on macOS) instead. It writes
+> the same writer file, checks its syntax with VS Code's built-in Node runtime,
+> and stores the snapshot path for this machine
+> (`tokenGauge.claude.statuslineSnapshotPathPerMachine`, in your User settings),
+> leaving you only the `statusLine` line to add to your own Claude settings. A
+> Workspace or Folder value can still take precedence, so check Settings or
+> Diagnostics if the card stays empty. Run it from a VS Code window attached to
+> Windows (a local window, not Remote), so the file lands on that side. The steps
+> below are the manual equivalent.
 
 The writer body is the same on every platform, so it is published once, in the
 `## WSL, Linux, macOS, or Git Bash` block of
@@ -39,7 +41,8 @@ The writer body is the same on every platform, so it is published once, in the
 is the tested source of the writer body; this guide does not carry a second copy
 of it.
 
-To create the writer by hand on Windows, copy that block, then follow the
+To create the writer by hand on Windows, copy only the writer body from that
+block, from the first `import` line to the final `}`. Then follow the
 `## PowerShell` section of the same page, which saves what you copied to
 `$HOME\.tokengauge\claude\claude-statusline-writer.mjs`, validates it with
 `node --check $writer`, and prints the absolute path with
@@ -55,16 +58,17 @@ writer path printed by `Resolve-Path`:
 {
   "statusLine": {
     "type": "command",
-    "command": "node C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs --file C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json"
+    "command": "node \"C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs\" --file \"C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json\""
   }
 }
 ```
 
 Windows path notes, all exercised at CLI level during setup validation:
 
-- Forward slashes (`C:/Users/...`) and backslashes (`C:\Users\...`) both work
-  for the writer's `--file`/`--dir` targets. Forward slashes avoid JSON
-  escaping, so they are used in the examples.
+- Quote both paths, as the setup command does. Claude Code may run the command
+  through Git Bash on Windows, and there unquoted backslash paths are mangled.
+  Quoted forward-slash paths work there and in PowerShell, and need no JSON
+  escaping, so the examples use them.
 - A target path containing spaces works when the whole command path is quoted.
   Prefer space-free locations such as `C:/Users/YOUR_USER/.tokengauge/...` so
   the `statusLine.command` string stays simple.
@@ -76,8 +80,9 @@ Windows path notes, all exercised at CLI level during setup validation:
 
 ## 3. Point TokenGauge at the snapshot
 
-Set `tokenGauge.claude.statuslineSnapshotPath` (User settings in a local
-window) to the snapshot **output** path, for example
+Set `tokenGauge.claude.statuslineSnapshotPathPerMachine` in your User settings
+(or `tokenGauge.claude.statuslineSnapshotPath`, whose User value WSL windows also
+apply) to the snapshot **output** path, for example
 `C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json` — the JSON
 the writer produces, not the writer script itself.
 
@@ -90,7 +95,7 @@ pass `--dir` instead of `--file` and point TokenGauge at the directory:
 {
   "statusLine": {
     "type": "command",
-    "command": "node C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs --dir C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshots"
+    "command": "node \"C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs\" --dir \"C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshots\""
   }
 }
 ```
@@ -139,6 +144,8 @@ directory) exists and has a recent modification time.
 
 ## Shell and platform notes
 
+- The shell that runs `statusLine.command` decides the quoting rules, which is
+  why both paths are quoted above.
 - This guide is PowerShell-first. Git Bash on Windows can also run the same
   canonical Node writer and was smoke-tested with local Windows Claude Code.
   It still uses the Windows filesystem and does not add POSIX file permissions

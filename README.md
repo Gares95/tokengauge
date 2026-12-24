@@ -283,9 +283,9 @@ read only when the Claude card is visible, as described under [Sources](#sources
    **TokenGauge: Run Source Doctor** for a readonly local setup-health report
    with sanitized next actions.
 4. For Claude Code, run **TokenGauge: Set Up Claude statusLine**. It writes the
-   statusLine writer for you, checks it, points
-   `tokenGauge.claude.statuslineSnapshotPath` at the snapshot, and shows you the
-   one line to add to your own Claude settings. See
+   statusLine writer for you, checks its syntax, points this machine's
+   `tokenGauge.claude.statuslineSnapshotPathPerMachine` at the snapshot, and
+   shows you the one line to add to your own Claude settings. See
    **[Claude Code setup](#claude-code-setup)** for that step and for the manual
    route, including a per-session snapshot directory (recommended when you run
    several Claude sessions) instead of a single snapshot file.
@@ -386,13 +386,14 @@ Open the Command Palette with `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS) and run
 - Writes the writer script to `~/.tokengauge/claude/claude-statusline-writer.mjs`,
   byte-for-byte the same writer documented below, so there is no shell quoting or
   here-doc to get wrong.
-- Validates it with `node --check` and tells you if that fails.
-- Writes the User-scope `tokenGauge.claude.statuslineSnapshotPath` for the
-  extension host where the command runs. Note that "User settings" names a
-  different file depending on where the extension host runs: in a WSL, Remote-SSH,
-  or Dev Container window it is that remote's own User settings, not the local
-  desktop ones. Workspace or Remote overrides can still win, so if the card stays
-  empty, check the Settings tabs and Cockpit Diagnostics.
+- Checks the writer's syntax with VS Code's built-in Node runtime and tells you
+  if that fails. Claude Code runs the writer with the `node` its own shell finds,
+  so make sure `node --version` works where you run Claude Code.
+- Sets `tokenGauge.claude.statuslineSnapshotPathPerMachine` in this machine's
+  settings: your User settings in a local window, or that remote's settings in a
+  WSL, Remote-SSH or Dev Container window. It never changes
+  `tokenGauge.claude.statuslineSnapshotPath`. If the card stays empty, check the
+  Settings tabs and Cockpit Diagnostics.
 - Opens a short report containing the exact `statusLine` line to add.
 
 It then leaves you one step, on purpose:
@@ -407,6 +408,16 @@ It then leaves you one step, on purpose:
 it. Keep a copy of `~/.claude/settings.json` first, and see
 [What your Claude status line will show](#what-your-claude-status-line-will-show)
 for a wrapper that runs the writer and then prints your own line as well.
+
+**Using both Windows and WSL?** Each environment has its own Claude Code, writer
+and snapshot. Run the setup command once in a local window and once in a WSL
+window: each stores its path for its own machine, so neither overwrites the
+other. An existing `tokenGauge.claude.statuslineSnapshotPath` value keeps
+working; note that VS Code also applies its User value in remote windows.
+
+**Which snapshot path applies:** the most specific settings level wins, in the
+order Folder, then Workspace, then User or Remote; at each level the per-machine
+value wins over `tokenGauge.claude.statuslineSnapshotPath`.
 
 The rest of this section is the manual route. You do not need it if the command
 worked, but it documents exactly what the command wrote, which is worth reading
@@ -499,7 +510,7 @@ exits non-zero.
 **Keeping your own status line.** Claude Code runs one `statusLine.command`, so
 the writer replaces whatever you had. To keep your own line as well, point
 `statusLine.command` at a small wrapper that feeds the writer and then prints
-whatever you want:
+whatever you want. This example is a Bash script:
 
 ```bash
 input=$(cat)
@@ -551,10 +562,11 @@ Two settings must point at different files:
    ```bash
    ls -l ~/.tokengauge/claude/statusline-snapshot.json
    ```
-   In WSL, Remote-SSH, or Dev Containers, set this in Remote or Workspace
-   settings for the window where TokenGauge runs. In Settings, check the User,
-   Remote, and Workspace tabs. Local desktop User settings can be different and
-   may not affect the remote extension host.
+   In WSL, Remote-SSH, or Dev Containers, VS Code also applies your local User
+   value unless Remote or Workspace settings override it. To use a different
+   path in that window, set it on the Remote tab or in Workspace settings, or set
+   `tokenGauge.claude.statuslineSnapshotPathPerMachine`, which each machine keeps
+   separately.
 2. **Edit Claude Code's settings file**: add or update this top-level block in
    `~/.claude/settings.json`. Merge it into the existing JSON object; do not
    delete unrelated settings. Use the absolute writer path printed by `realpath`
@@ -575,7 +587,7 @@ Two settings must point at different files:
    {
      "statusLine": {
        "type": "command",
-       "command": "node C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs --file C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json"
+       "command": "node \"C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs\" --file \"C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json\""
      }
    }
    ```
@@ -662,6 +674,10 @@ a configured Claude statusLine snapshot and/or the explicit Codex probe opt-in.
 - `tokenGauge.claude.statuslineSnapshotPath`: where the cockpit reads the
   passive Claude statusLine snapshot you choose to write (the opt-in native
   bridge).
+- `tokenGauge.claude.statuslineSnapshotPathPerMachine`: the same path, kept
+  separately for each machine; **Set Up Claude statusLine** writes this one. See
+  [Set it up with one command](#set-it-up-with-one-command) for which value
+  applies.
 - `tokenGauge.providers.codex.nativeStatusProbe` (default `false`): the
   **explicit opt-in** for the local Codex native app-server probe. Off by
   default; nothing is spawned while off. When on and the Codex card is visible,
@@ -719,9 +735,9 @@ commands are the primary surface; provider and local-data management commands ar
 **Setup:**
 
 - **TokenGauge: Set Up Claude statusLine**: write the Claude statusLine writer
-  to `~/.tokengauge/claude/`, validate it with `node --check`, write the
-  User-scope `tokenGauge.claude.statuslineSnapshotPath` for the extension host
-  where the command runs, and show the exact `statusLine` line to add to
+  to `~/.tokengauge/claude/`, check its syntax with VS Code's built-in Node
+  runtime, set `tokenGauge.claude.statuslineSnapshotPathPerMachine` in this
+  machine's settings, and show the exact `statusLine` line to add to
   `~/.claude/settings.json`. It does **not** edit your Claude config, write
   project settings, or change any privacy setting: the snapshot path is the only
   value it writes.

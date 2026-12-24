@@ -200,14 +200,14 @@ requirePhrases(
     'up to 32 hash-named snapshot files',
     'never deletes snapshot files',
     'claude-statusline-writer.mjs',
-    'node --check',
+    "VS Code's built-in Node runtime",
     'statusLine.command',
-    'User-scope `tokenGauge.claude.statuslineSnapshotPath`',
-    'Workspace or Remote overrides can still win',
+    "`tokenGauge.claude.statuslineSnapshotPathPerMachine` in this machine's settings",
+    'Folder, then Workspace, then User or Remote',
     '--file /home/YOUR_USER/.tokengauge/claude/statusline-snapshot.json',
     '--dir /home/YOUR_USER/.tokengauge/claude/statusline-snapshots',
-    'node C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs',
-    '--file C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json',
+    'node \\"C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs\\"',
+    '--file \\"C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json\\"',
     'C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json',
     'do not run bare `/statusline`',
     'Use the absolute writer path',
@@ -329,7 +329,7 @@ requirePhrases(
   [
     'Updating TokenGauge does not update a writer that is already on your machine',
     'run **TokenGauge: Set Up Claude statusLine** again',
-    'points `tokenGauge.claude.statuslineSnapshotPath` back at the single snapshot file',
+    'points `tokenGauge.claude.statuslineSnapshotPathPerMachine` back at the single snapshot file',
   ],
   'missing-writer-update-guidance',
 );
@@ -673,9 +673,9 @@ const REFERENCE_DOCS = {
     'as soon as Claude Code reports',
   ],
   'docs/remote-setups.md': [
-    // 'desktop' is load-bearing: "User settings" names a different file in a
-    // remote window than on the desktop, and conflating them sent users to edit
-    // the wrong machine's settings.
+    // 'desktop' is load-bearing: the page must name the local desktop User
+    // settings explicitly, which also apply in remote windows unless Remote or
+    // Workspace settings override them.
     'Local desktop User settings',
     'Same-host setup is preferred',
     'Cross-host paths',
