@@ -361,7 +361,8 @@ suite('AgentCard — provenance footer', () => {
   const PRIVACY_LINE = "Reads only your agent's status, never your prompts, code, or logs";
 
   // Claude and Codex cards in every visual state the footer can sit under:
-  // live, stale, collision, critical, not configured, probe off, and blocked.
+  // live, stale, degraded with a retained value (including weekly-only Codex),
+  // collision, critical, not configured, probe off, unavailable, and blocked.
   function cardsInEveryState(): GaugeCardViewModel[] {
     const codex = {
       agent: 'codex',
@@ -374,6 +375,20 @@ suite('AgentCard — provenance footer', () => {
       liveCard(codex),
       liveCard({ freshness: 'stale', reason: 'native_status_stale' }),
       liveCard({ ...codex, freshness: 'stale', reason: 'codex_probe_stale' }),
+      liveCard({ freshness: 'degraded', reason: 'native_temporarily_unavailable' }),
+      liveCard({
+        ...codex,
+        freshness: 'degraded',
+        reason: 'codex_probe_temporarily_unavailable',
+        session: { centerLabel: '—', state: 'unavailable', reason: 'no_source' },
+        weekly: gauge({
+          usedPct: 7,
+          leftPct: 93,
+          centerLabel: '7%',
+          subLabel: '93% left · resets Mon',
+          state: 'degraded',
+        }),
+      }),
       liveCard({ freshness: 'degraded', reason: 'snapshot_writer_collision' }),
       liveCard({
         ...codex,
@@ -386,6 +401,12 @@ suite('AgentCard — provenance footer', () => {
         colorKey: 'claude',
       }),
       blockedCard('codex_probe_disabled'),
+      blockedCard('codex_probe_pending'),
+      blockedCard('no_candidate', {
+        agent: 'claude-code',
+        agentLabel: 'Claude Code',
+        colorKey: 'claude',
+      }),
       blockedCard('codex_probe_failed'),
     ];
   }
@@ -477,6 +498,93 @@ suite('AgentCard — provenance footer', () => {
       AgentCard({ card: blockedCard('codex_probe_failed'), showProvenanceFooter: false }),
     );
     assert.match(blocked, /Blocked/, 'blocked badge');
+  });
+
+  // The essentials every state keeps with the footer off, checked against the
+  // existing copy: the state badge, the retained-value note, the setup callout,
+  // the risk pill, and (technical details on) the cost disclaimer.
+  test('Footer off: every state keeps its badge, note, setup callout, risk pill, and cost disclaimer', () => {
+    type Essentials = {
+      readonly badge: string;
+      readonly note?: CockpitFieldReason;
+      readonly setup?: string;
+      readonly risk?: string;
+    };
+    const expected: Readonly<Record<string, Essentials>> = {
+      'Claude Code fresh ok': { badge: 'Live' },
+      'Codex fresh ok': { badge: 'Live' },
+      'Claude Code stale native_status_stale': { badge: 'Last known', note: 'native_status_stale' },
+      'Codex stale codex_probe_stale': { badge: 'Last known', note: 'codex_probe_stale' },
+      'Claude Code degraded native_temporarily_unavailable': {
+        badge: 'Last known',
+        note: 'native_temporarily_unavailable',
+      },
+      'Codex degraded codex_probe_temporarily_unavailable': {
+        badge: 'Last known',
+        note: 'codex_probe_temporarily_unavailable',
+      },
+      'Claude Code degraded snapshot_writer_collision': {
+        badge: 'Last known',
+        note: 'snapshot_writer_collision',
+      },
+      'Codex fresh critical': { badge: 'Live', risk: 'Critical' },
+      'Claude Code unavailable statusline_snapshot_not_configured': {
+        badge: 'Not configured',
+        setup: 'Not configured',
+      },
+      'Codex unavailable codex_probe_disabled': {
+        badge: 'Probe off',
+        setup: 'Native probe is off',
+      },
+      'Codex unavailable codex_probe_pending': {
+        badge: 'Unavailable',
+        setup: 'Awaiting native status',
+      },
+      'Claude Code unavailable no_candidate': { badge: 'Unavailable', setup: 'No native status' },
+      'Codex unavailable codex_probe_failed': { badge: 'Blocked', setup: 'Native status blocked' },
+    };
+    function classText(out: unknown, className: string): string[] {
+      const matches = nodesWhere(out, (props) =>
+        String(props.className ?? '')
+          .split(/\s+/)
+          .includes(className),
+      );
+      return matches.map((node) => textContent(node).trim());
+    }
+
+    const cards = cardsInEveryState();
+    assert.equal(cards.length, Object.keys(expected).length, 'every state lists its essentials');
+    for (const card of cards) {
+      const key = `${card.agentLabel} ${card.freshness} ${card.reason ?? card.risk}`;
+      const want = expected[key];
+      assert.ok(want, `${key}: essentials listed`);
+      for (const showTechnicalDetails of [false, true]) {
+        const out = AgentCard({ card, showTechnicalDetails, showProvenanceFooter: false });
+        const where = `${key}${showTechnicalDetails ? ' (technical details on)' : ''}`;
+        assert.deepEqual(classText(out, 'tg-badge'), [want.badge], `${where}: state badge`);
+        if (want.note !== undefined) {
+          assert.ok(textContent(out).includes(REASON_COPY[want.note]), `${where}: note`);
+        }
+        assert.deepEqual(
+          classText(out, 'tg-setup__title'),
+          want.setup !== undefined ? [want.setup] : [],
+          `${where}: setup callout`,
+        );
+        assert.deepEqual(
+          classText(out, 'risk-pill__text'),
+          want.risk !== undefined ? [want.risk] : [],
+          `${where}: risk pill`,
+        );
+      }
+    }
+
+    const technical = textContent(
+      AgentCard({ card: liveCard(), showTechnicalDetails: true, showProvenanceFooter: false }),
+    );
+    assert.ok(
+      technical.includes('Cost $1.20 (reported by the agent, not a bill)'),
+      'cost disclaimer stays',
+    );
   });
 });
 
