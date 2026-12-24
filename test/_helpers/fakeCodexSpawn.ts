@@ -241,6 +241,19 @@ export const POSIX_PASS_THROUGH = process.platform !== 'win32';
 // POSIX and signals that group; Windows has no process groups.
 export const OWNS_PROCESS_GROUPS = process.platform !== 'win32';
 
+// Only an app-server start on POSIX leads its own process group (`true`). On
+// Windows the runner passes the default (`false`), which may also be absent,
+// never `true`. The login-shell lookup never passes the option at all.
+export function detachedOptionAllowed(
+  role: PassThroughEntry['role'],
+  ownsProcessGroups: boolean,
+  options: childProcess.SpawnOptions,
+): boolean {
+  const detached = Object.hasOwn(options, 'detached') ? options.detached : undefined;
+  if (role === 'login-shell') return detached === undefined;
+  return ownsProcessGroups ? detached === true : detached !== true;
+}
+
 // The options the runner passes for an app-server start, for tests that start
 // a fake themselves.
 export function appServerSpawnOptions(
@@ -621,11 +634,7 @@ export function createGuardedSpawn(options: GuardedSpawnOptions): GuardedSpawn {
     for (const key of Object.keys(spawnOptions)) {
       if (!OPTION_KEYS.has(key)) refuse(`${command}: unexpected option ${key}`);
     }
-    // Only an app-server start on POSIX leads its own process group; the
-    // login-shell lookup never does.
-    const ownGroup = role === 'app-server' && OWNS_PROCESS_GROUPS;
-    const detached = Object.hasOwn(spawnOptions, 'detached') ? spawnOptions.detached : undefined;
-    if (ownGroup ? detached !== true : detached !== undefined) {
+    if (!detachedOptionAllowed(role, OWNS_PROCESS_GROUPS, spawnOptions)) {
       refuse(`${command}: unexpected option detached`);
     }
     if (spawnOptions.shell !== false) refuse(`${command}: shell is not false`);

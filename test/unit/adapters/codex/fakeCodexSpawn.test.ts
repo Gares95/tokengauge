@@ -17,6 +17,7 @@ import {
   APPROVED_SHELLS,
   appServerSpawnOptions,
   createGuardedSpawn,
+  detachedOptionAllowed,
   fakeCodexPath,
   fakeShellPath,
   type GuardedSpawn,
@@ -189,6 +190,28 @@ suite('Fake Codex spawn: fail-closed harness', () => {
     await started.closed;
     assert.ok(lines().includes(`stopped ${child.pid}`), lines().join(', '));
     assert.deepEqual(fake.signals, [], 'a signal ended the fake');
+  });
+
+  test('The detached option fits the start: true for a POSIX app-server, the default on Windows, never for the login shell', () => {
+    const cases: [PassThroughEntry['role'], boolean, childProcess.SpawnOptions, boolean][] = [
+      ['app-server', false, {}, true],
+      ['app-server', false, { detached: false }, true],
+      ['app-server', false, { detached: true }, false],
+      ['app-server', true, { detached: true }, true],
+      ['app-server', true, {}, false],
+      ['app-server', true, { detached: false }, false],
+    ];
+    for (const ownsGroups of [true, false]) {
+      cases.push(
+        ['login-shell', ownsGroups, {}, true],
+        ['login-shell', ownsGroups, { detached: false }, false],
+        ['login-shell', ownsGroups, { detached: true }, false],
+      );
+    }
+    for (const [role, ownsGroups, options, allowed] of cases) {
+      const label = `${role}, owns groups ${ownsGroups}, ${JSON.stringify(options)}`;
+      assert.equal(detachedOptionAllowed(role, ownsGroups, options), allowed, label);
+    }
   });
 
   test('Runner options outside the expected shape are refused before anything starts', () => {
