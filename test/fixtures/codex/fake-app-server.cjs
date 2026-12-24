@@ -7,6 +7,8 @@
 // The log holds only this process's pid and the method names it received,
 // plus, for `stdin-deaf`, a late-reply line and a stop line with its pid, and,
 // with TG_FAKE_KEEP_ALIVE=1, an input-closed line and a stop line.
+// `error-initialize` and `error-ratelimits` answer that request with a JSON-RPC
+// error whose message and data carry a canary that must never surface.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -21,7 +23,11 @@ const BEHAVIOURS = new Set([
   'close-stdin',
   'stdin-deaf',
   'out-of-range-reset',
+  'error-initialize',
+  'error-ratelimits',
 ]);
+
+const ERROR_REPLY_CANARY = 'TG-CANARY-ERRREPLY-401';
 
 const [behaviour, logPath, ...windowArgs] = process.argv.slice(2);
 const fixtureFile = path.join(__dirname, 'app-server-ratelimits.json');
@@ -72,6 +78,18 @@ function log(line) {
 
 function send(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`);
+}
+
+function sendError(id) {
+  send({
+    jsonrpc: '2.0',
+    id,
+    error: {
+      code: -32603,
+      message: `backend usage request failed: 401 Unauthorized ${ERROR_REPLY_CANARY}`,
+      data: { reason: ERROR_REPLY_CANARY },
+    },
+  });
 }
 
 function stayAlive() {
@@ -135,6 +153,13 @@ function reply(id, method) {
 
 function onRequest(lines, message) {
   if (behaviour === 'hang-initialize') return;
+  if (
+    (behaviour === 'error-initialize' && message.method === 'initialize') ||
+    (behaviour === 'error-ratelimits' && message.method === 'account/rateLimits/read')
+  ) {
+    sendError(message.id);
+    return;
+  }
   if (behaviour === 'hang-ratelimits' && message.method !== 'initialize') return;
   if (behaviour === 'drift') {
     process.stdout.write('not a json-rpc line\n');

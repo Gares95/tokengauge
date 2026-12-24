@@ -27,6 +27,9 @@
 //   - Strict zod on consumed fields (tolerant of added keys via `.loose()`) plus
 //     a windowDurationMins 300/10080 shape check before window assignment.
 //     Any drift fails CLOSED to `codex_protocol_drift` — never a fabricated gauge.
+//     Drift means a SUCCESS reply with an unrecognized shape. A JSON-RPC error
+//     reply is a failed probe (`codex_probe_failed`): the runner passes only the
+//     fact that it was an error, never its code, message or data.
 //   - The initialize response can carry path-like fields (codexHome,
 //     requestUserAgent). ONLY a sanitized version/userAgent fingerprint crosses
 //     into the result; the raw initialize payload never reaches the result,
@@ -78,6 +81,10 @@ export interface CodexProbeExchange {
   writeLine(obj: unknown): void;
   readResult(id: number): Promise<unknown>;
 }
+
+// What readResult resolves for a JSON-RPC error reply. It carries no data: the
+// error's code, message and data are never read.
+export const CODEX_ERROR_REPLY: object = Object.freeze({});
 
 export interface CodexProbeRunResult {
   // false when the binary could not be located (ENOENT / not on PATH).
@@ -429,6 +436,9 @@ export class CodexAppServerProbe {
       reach('initialize_sent');
       const initialize = await this.withTimeout(exchange.readResult(1), signal);
       reach('initialize_received');
+      if (initialize === CODEX_ERROR_REPLY) {
+        return settleFail('codex_probe_failed', killOnce, stage);
+      }
       const codexVersion = fingerprintFromInitialize(initialize);
 
       // Never send the backend-touching status call once cancelled.
@@ -442,6 +452,9 @@ export class CodexAppServerProbe {
       reach('ratelimits_sent');
       const rawRateLimits = await this.withTimeout(exchange.readResult(2), signal);
       reach('ratelimits_received');
+      if (rawRateLimits === CODEX_ERROR_REPLY) {
+        return settleFail('codex_probe_failed', killOnce, stage);
+      }
 
       const parsed = CodexRateLimitsSchema.safeParse(rawRateLimits);
       if (!parsed.success) {

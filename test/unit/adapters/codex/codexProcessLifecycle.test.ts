@@ -33,6 +33,7 @@ import {
   createGuardedSpawn,
   type ExistenceObservation,
   expectedEarlyExitCleanup,
+  FAKE_ERROR_REPLY_CANARY,
   fakeCodexPath,
   fakeShellPath,
   type GuardedChild,
@@ -65,6 +66,8 @@ export const LIFECYCLE_TEST_TITLES: readonly string[] = [
   'After an abort no further write is even attempted through the exchange',
   'The login-shell lookup leads no process group and an abort ends only the shell',
   'The observer hears started once, on the app-server spawn and before any cleanup report, never for the lookup or a missing executable',
+  'An error reply to the status call is a failed probe, never drift, and ends its child',
+  'An error reply to initialize is a failed probe that sends no status call',
 ];
 
 export const ZERO_START_TITLES: readonly string[] = [LIFECYCLE_TEST_TITLES[2]];
@@ -770,6 +773,43 @@ suite('Codex process lifecycle — guarded Node fakes', () => {
       assert.deepEqual(cleanup.reports, ['pending', 'confirmed']);
       assertSpared(fake, unrelated);
       await endUnrelated(unrelated);
+    });
+  }
+
+  // An error reply says why only in free text, so the probe reports a failed
+  // check and keeps nothing of the reply.
+  for (const [index, behaviour, stage, methods] of [
+    [
+      18,
+      'error-ratelimits',
+      'ratelimits_received',
+      ['method initialize', 'method initialized', 'method account/rateLimits/read'],
+    ],
+    [19, 'error-initialize', 'initialize_received', ['method initialize']],
+  ] as const) {
+    test(LIFECYCLE_TEST_TITLES[index], async () => {
+      const fake = makeGuard({ codex: { kind: 'app-server', behaviour } });
+      const cleanup = observeCleanup(fake);
+      const probe = probeThrough(fake, cleanup, 10_000);
+      const outcome = await probe.run(new AbortController().signal);
+
+      assert.equal(outcome.ok, false);
+      if (outcome.ok) return;
+      assert.equal(outcome.reason, 'codex_probe_failed');
+      assert.equal(outcome.stage, stage);
+      assert.equal(JSON.stringify(outcome).includes(FAKE_ERROR_REPLY_CANARY), false);
+      const own = ownChild(fake);
+      assert.ok(own !== undefined);
+      const pid = loggedPid(own);
+      assert.ok(pid !== undefined);
+      assert.ok(await waitFor(() => cleanupEnded(cleanup), CLEANUP_WAIT_MS));
+      await own.closed;
+      assert.ok(await waitFor(() => !isAlive(pid)), 'the probe child survived');
+      assert.deepEqual(cleanup.reports, ['pending', 'confirmed']);
+      assert.deepEqual(
+        logLines(own).filter((line) => line.startsWith('method ')),
+        methods,
+      );
     });
   }
 

@@ -23,12 +23,13 @@ import { spawn } from 'node:child_process';
 import { accessSync, constants, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import type {
-  CodexCliResolverLabel,
-  CodexCliResolverStage,
-  CodexProbeExchange,
-  CodexProbeRunRequest,
-  CodexProbeRunResult,
+import {
+  CODEX_ERROR_REPLY,
+  type CodexCliResolverLabel,
+  type CodexCliResolverStage,
+  type CodexProbeExchange,
+  type CodexProbeRunRequest,
+  type CodexProbeRunResult,
 } from './CodexAppServerProbe';
 
 // Bound the buffered stderr so a chatty child can never grow memory unbounded.
@@ -387,7 +388,7 @@ function spawnCodexAppServerProcess(
       }
       if (parsed === null || typeof parsed !== 'object') return;
       request.onIo?.('stdout_json_parsed');
-      const record = parsed as { id?: unknown; result?: unknown };
+      const record = parsed as { id?: unknown; result?: unknown; error?: unknown };
       if (typeof record.id !== 'number') {
         // A method/notification line (e.g. remoteControl/status/changed) — observed,
         // ignored for correlation. Marker only; no payload crosses.
@@ -395,7 +396,12 @@ function spawnCodexAppServerProcess(
         return;
       }
       const id = record.id;
-      const payload = record.result;
+      // An error reply is passed on only as the fact that it was one; nothing
+      // inside `error` is read.
+      const payload =
+        record.result === undefined && typeof record.error === 'object' && record.error !== null
+          ? CODEX_ERROR_REPLY
+          : record.result;
       request.onIo?.('response_matched');
       const waiter = pendingById.get(id);
       if (waiter !== undefined) {

@@ -49,7 +49,12 @@ export type FakeAppServerBehaviour =
   | 'exit-early'
   | 'close-stdin'
   | 'stdin-deaf'
-  | 'out-of-range-reset';
+  | 'out-of-range-reset'
+  | 'error-initialize'
+  | 'error-ratelimits';
+
+// The canary the `error-*` fakes put in their error message and data.
+export const FAKE_ERROR_REPLY_CANARY = 'TG-CANARY-ERRREPLY-401';
 
 export type FakeLauncherMode = 'wait' | 'exit-first' | 'deaf-child';
 
