@@ -698,7 +698,8 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
         writeFile: async (file, contents) => {
           await fs.writeFile(file, contents, { encoding: 'utf8', mode: 0o600 });
         },
-        // Closed boolean only; node's stderr never reaches a surface.
+        // VS Code's own runtime (process.execPath), not a PATH lookup: this checks
+        // syntax only. Closed boolean; stderr never reaches a surface.
         syntaxCheck: (file) =>
           new Promise<boolean>((resolve) => {
             execFile(process.execPath, ['--check', file], { timeout: 10_000 }, (error) => {

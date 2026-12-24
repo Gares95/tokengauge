@@ -202,7 +202,26 @@ suite('Set Up Claude statusLine: honest failure', () => {
     const result = await runSetupClaudeStatusline(deps);
     assert.equal(result.syntaxOk, false);
     assert.equal(result.wroteWriter, true, 'the writer is still on disk');
-    assert.match(rec.reports.join('\n'), /Could not verify/i);
+    const report = rec.reports.join('\n');
+    assert.match(
+      report,
+      /Could not check the writer's syntax with VS Code's built-in Node runtime\. The writer was still written/,
+    );
+    assert.ok(!report.includes('on this PATH'), 'no PATH claim');
+  });
+
+  // The check runs VS Code's bundled runtime, so it proves nothing about the
+  // `node` Claude Code's shell will find; the report must not claim it does.
+  test('a passed syntax check is described as a syntax check only', async () => {
+    const { deps, rec } = harness();
+    await runSetupClaudeStatusline(deps);
+    const report = rec.reports.join('\n');
+    assert.match(
+      report,
+      /- Checked the writer's syntax with VS Code's built-in Node runtime\. Claude Code runs the writer with the `node` its own shell finds, so make sure `node --version` works where you run Claude Code\./,
+    );
+    assert.ok(!report.includes('Verified it parses with `node --check`'));
+    assert.ok(!report.includes('on this PATH'));
   });
 
   test('an unwritable home directory fails without claiming the writer exists', async () => {

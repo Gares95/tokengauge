@@ -65,8 +65,9 @@ export interface SetupClaudeStatuslineDeps {
   readonly readCanonicalWriter: () => Promise<string>;
   readonly ensureDir: (dir: string) => Promise<void>;
   readonly writeFile: (file: string, contents: string) => Promise<void>;
-  // `node --check <file>`; resolves false when node is unavailable or the file
-  // does not parse. Never surfaces raw stderr.
+  // Syntax-checks the file with VS Code's built-in Node runtime; resolves false
+  // when that check cannot run or the file does not parse. It says nothing about
+  // the `node` Claude Code's shell will find. Never surfaces raw stderr.
   readonly syntaxCheck: (file: string) => Promise<boolean>;
   // Writes ONLY tokenGauge.claude.statuslineSnapshotPathPerMachine, never the
   // shared tokenGauge.claude.statuslineSnapshotPath.
@@ -131,8 +132,8 @@ function report(input: {
     '',
     `- Wrote the statusLine writer to \`${writerPath}\`.`,
     syntaxOk
-      ? '- Verified it parses with `node --check`.'
-      : '- Could not verify it with `node --check`. Node may not be on this PATH. The writer was still written; check it before relying on the card.',
+      ? "- Checked the writer's syntax with VS Code's built-in Node runtime. Claude Code runs the writer with the `node` its own shell finds, so make sure `node --version` works where you run Claude Code."
+      : "- Could not check the writer's syntax with VS Code's built-in Node runtime. The writer was still written; check it before relying on the card.",
     wroteSetting
       ? `- Set \`tokenGauge.claude.statuslineSnapshotPathPerMachine\` to \`${snapshotPath}\` in ${MACHINE_SETTINGS}.`
       : `- Could not save \`tokenGauge.claude.statuslineSnapshotPathPerMachine\`. Set it manually to \`${snapshotPath}\` in ${MACHINE_SETTINGS} before expecting the Claude card to read this snapshot.`,
@@ -230,8 +231,7 @@ export async function runSetupClaudeStatusline(
     return { status: 'failed', wroteWriter: false, syntaxOk: false, wroteSetting: false, scope };
   }
 
-  // A failed syntax check is reported, not fatal: the writer is on disk and the
-  // user may simply not have node on the extension host PATH.
+  // A failed syntax check is reported, not fatal: the writer is already on disk.
   const syntaxOk = await deps.syntaxCheck(writerPath).catch(() => false);
 
   let before: SnapshotPathInspections;
