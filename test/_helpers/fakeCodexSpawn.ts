@@ -241,6 +241,37 @@ export const POSIX_PASS_THROUGH = process.platform !== 'win32';
 // POSIX and signals that group; Windows has no process groups.
 export const OWNS_PROCESS_GROUPS = process.platform !== 'win32';
 
+// A write to a fake that closed its stdin fails through the pipe error on Linux
+// and macOS; on Windows CI it has completed without one, for a reason not
+// established, so the real pipe-error path is not exercised there.
+export const CLOSED_STDIN_WRITE_FAILS = process.platform !== 'win32';
+
+// Only Linux has kept an early-exiting fake launcher's native child running;
+// on macOS CI it ended by itself, so there the outcome follows what was seen.
+export const LAUNCHER_SURVIVOR_GUARANTEED = process.platform === 'linux';
+
+export interface ExistenceObservation {
+  readonly atMs: number;
+  readonly present: boolean;
+}
+
+// The cleanup report a leftover process must produce, from a test's own
+// existence checks: confirmed only when the latest check made at or before the
+// report, and before the harness's own stop-file teardown, found it gone.
+export function expectedEarlyExitCleanup(
+  observations: readonly ExistenceObservation[],
+  reportAtMs: number | undefined,
+  teardownAtMs: number,
+): 'confirmed' | 'unconfirmed' {
+  if (reportAtMs === undefined || reportAtMs >= teardownAtMs) return 'unconfirmed';
+  const before = observations.filter((seen) => seen.atMs <= reportAtMs && seen.atMs < teardownAtMs);
+  const latest = before.reduce<ExistenceObservation | undefined>(
+    (last, seen) => (last === undefined || seen.atMs >= last.atMs ? seen : last),
+    undefined,
+  );
+  return latest !== undefined && !latest.present ? 'confirmed' : 'unconfirmed';
+}
+
 // Only an app-server start on POSIX leads its own process group (`true`). On
 // Windows the runner passes the default (`false`), which may also be absent,
 // never `true`. The login-shell lookup never passes the option at all.

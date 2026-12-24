@@ -18,6 +18,7 @@ import {
   appServerSpawnOptions,
   createGuardedSpawn,
   detachedOptionAllowed,
+  expectedEarlyExitCleanup,
   fakeCodexPath,
   fakeShellPath,
   type GuardedSpawn,
@@ -211,6 +212,25 @@ suite('Fake Codex spawn: fail-closed harness', () => {
     for (const [role, ownsGroups, options, allowed] of cases) {
       const label = `${role}, owns groups ${ownsGroups}, ${JSON.stringify(options)}`;
       assert.equal(detachedOptionAllowed(role, ownsGroups, options), allowed, label);
+    }
+  });
+
+  test('A leftover reads confirmed only when the test saw it gone at or before the report and before its own teardown', () => {
+    const present = (atMs: number) => ({ atMs, present: true });
+    const gone = (atMs: number) => ({ atMs, present: false });
+    const cases: [string, Parameters<typeof expectedEarlyExitCleanup>, string][] = [
+      ['present at the report', [[present(10), present(20)], 30, 100], 'unconfirmed'],
+      ['seen gone before the report', [[present(10), gone(20)], 30, 100], 'confirmed'],
+      ['seen gone in the report turn', [[present(10), gone(30)], 30, 100], 'confirmed'],
+      ['gone only after the teardown', [[present(10), gone(150)], 50, 100], 'unconfirmed'],
+      ['report after the teardown', [[present(10), gone(120)], 130, 100], 'unconfirmed'],
+      ['report before any disappearance', [[present(10), gone(20)], 15, 100], 'unconfirmed'],
+      ['seen again after a gone check', [[gone(10), present(20)], 30, 100], 'unconfirmed'],
+      ['no observation', [[], 30, 100], 'unconfirmed'],
+      ['no report', [[gone(10)], undefined, 100], 'unconfirmed'],
+    ];
+    for (const [label, args, expected] of cases) {
+      assert.equal(expectedEarlyExitCleanup(...args), expected, label);
     }
   });
 
