@@ -656,15 +656,43 @@ Claude Code sessions at once**. Start with single-file mode; it is the simplest.
     }
   }
   ```
-  TokenGauge reads only that exact directory, non-recursively. It considers
-  up to 32 hash-named snapshot files, treats files rewritten within about
-  90 seconds as active, and never deletes snapshot files.
+  TokenGauge reads only that exact directory, non-recursively. It checks all
+  eligible names within the limits below and never deletes snapshot files.
   One timing difference: single-file mode also watches the exact configured
   file for instant pickup, while directory mode is poll-only — updates appear
   on the next poll (at most about 15 seconds).
 - **You do not need to migrate** a working single-file setup unless you want
   better multi-session presence. Neither mode changes what the account-level
   gauges report.
+
+### When a snapshot scan is incomplete
+
+TokenGauge checks up to 4,096 directory entries, including unrelated names.
+It checks file metadata for up to 1,026 matching names, eight at a time.
+Only regular files with the writer's hash-based names qualify. The directory
+itself may be a link. TokenGauge skips linked entries and compares the opened
+file's identity with the earlier check. These checks cannot guarantee that a
+file stays unchanged while another program writes to it.
+
+Files modified within the last 90 seconds count as active, including files
+dated up to 5 seconds ahead. Check the system clock if files appear further
+ahead. TokenGauge reads up to 32 active snapshots, newest first, breaking ties
+by filename. A torn or unreadable active file still counts toward session
+presence. With multiple active writers, session details stay hidden and
+the oldest contributing sample limits freshness.
+
+Run **TokenGauge: Run Source Doctor** for the reason. A limit stops the new
+reading. TokenGauge never merges an arbitrary subset or deletes snapshot files.
+A previous reading may remain visible as last known.
+
+| Source Doctor finding | What to do |
+|---|---|
+| Too many directory entries | Choose a dedicated snapshot directory and point both the writer and TokenGauge to it. |
+| Too many matching snapshots | Move inactive snapshots elsewhere. |
+| Too many active writers | Close unused sessions and wait 90 seconds. |
+| Metadata scan incomplete | Check permissions. If listing and metadata checks take 500 ms or more, try a smaller directory on the local filesystem. |
+| Directory unreadable or active snapshots unusable | Check the path and read permissions in this window. Run Claude Code again with the documented writer. |
+| Snapshot exceeds 64 KiB | Check the writer output and regenerate the snapshot. The limit applies in both modes. |
 
 ## Configuration
 
@@ -820,7 +848,7 @@ message, and a new valid snapshot can restore fresh status when it supports the
 displayed values. A snapshot whose writer timestamp is missing, is not a valid
 date and time with a time zone, or is more than 5 seconds ahead of VS Code's
 clock is still read: it shows the last-known value with unknown freshness, and
-in single-file mode the Source Doctor reports which. If the writer's
+in both modes the Source Doctor reports which. If the writer's
 clock runs ahead of VS Code's, an unchanged sample that first showed unknown
 freshness can read fresh for up to about 5 minutes once VS Code's clock reaches
 its timestamp. That is a limitation of judging freshness by clock time, not a
@@ -828,8 +856,8 @@ sign of a new write; correcting the clock resolves it. A snapshot that is
 malformed as a whole, including one whose `timestamp` field is empty, longer
 than 64 characters or not text, is different: the strict snapshot schema rejects
 it, TokenGauge reads nothing from it and keeps only a value it already had as
-last known, and in single-file mode the Source Doctor reports the snapshot as
-rejected.
+last known. The Source Doctor reports a rejected single snapshot or warns
+when no active directory snapshot is usable.
 
 When TokenGauge keeps an earlier, higher Claude usage value, a newer snapshot
 reporting a lower value in the same usage window does not refresh that value's
@@ -954,11 +982,9 @@ requiring logs or credentials.
 A Claude card that reads `Last known` after Claude Code has been idle for about
 5 minutes is expected. If it still reads `Last known` right after a new message,
 there are two usual causes. The writer timestamp may be missing or invalid, or
-the writer's clock may be ahead of VS Code's; in single-file mode the Source
-Doctor reports which. In snapshot-directory mode it does not check each writer's
-timestamp yet, so a successful directory check does not mean every writer's
-timestamp is usable. If the Source Doctor finds no timestamp problem in
-single-file mode, TokenGauge is keeping an earlier, higher usage value whose
+the writer's clock may be ahead of VS Code's. In snapshot-directory mode the
+Source Doctor checks each contributing writer's timestamp. If it finds no
+timestamp problem, TokenGauge may be keeping an earlier, higher usage value whose
 supporting snapshot has aged, as described under Status bar, badges, and timing.
 A new valid snapshot can restore fresh status once it reports that value or
 higher, or once that usage window resets, provided no other value the card still

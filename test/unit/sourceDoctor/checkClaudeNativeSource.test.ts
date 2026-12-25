@@ -1,4 +1,5 @@
 import * as assert from 'node:assert/strict';
+import { readStatuslineSnapshotCandidate } from '../../../src/core/cockpit/readStatuslineSnapshot';
 import {
   FRESHNESS_LIMIT_MS,
   type SourceCandidate,
@@ -27,20 +28,29 @@ const VALID_SNAPSHOT = {
   },
 };
 
-function baseInput(overrides: Partial<Parameters<typeof checkClaudeNativeSource>[0]> = {}) {
+function baseInput(
+  overrides: Partial<Parameters<typeof checkClaudeNativeSource>[0]> & {
+    readFile?: () => string;
+  } = {},
+) {
+  const { readFile = () => JSON.stringify(VALID_SNAPSHOT), ...args } = overrides;
+  const path = args.configuredLocation ?? '/configured/source';
   return {
     visible: true,
-    configuredLocation: '/configured/source',
+    configuredLocation: path,
     statsCacheLocation: '/configured/stats',
-    readFile: () => JSON.stringify(VALID_SNAPSHOT),
-    isDirectory: () => false,
-    listDir: () => [],
-    join: (...parts: string[]) => parts.join('/'),
-    hasher,
+    observation:
+      args.observation ??
+      (path && args.visible !== false
+        ? {
+            mode: 'file' as const,
+            ...readStatuslineSnapshotCandidate(path, { readFile, hasher, now: () => NOW }),
+          }
+        : undefined),
     now: () => NOW,
     readStatsCacheCandidates: () => [],
     platform: 'linux',
-    ...overrides,
+    ...args,
   } satisfies Parameters<typeof checkClaudeNativeSource>[0];
 }
 
@@ -258,8 +268,12 @@ suite('Native Source Doctor — Claude checks', () => {
   test('Directory mode distinguishes no active writer from a bad snapshot source', () => {
     const report = checkClaudeNativeSource(
       baseInput({
-        isDirectory: () => true,
-        listDir: () => [],
+        observation: {
+          mode: 'directory',
+          status: 'snapshot_dir_no_active_writer',
+          presence: 0,
+          activeWriters: 0,
+        },
       }),
     );
 

@@ -254,6 +254,8 @@ suite('AgentCard — no-value states render a SetupCallout, never a 0% meter', (
   const cases: ReadonlyArray<readonly [CockpitFieldReason, RegExp, string]> = [
     ['statusline_snapshot_not_configured', /Not configured/, 'openClaudeSnapshotPathSetting'],
     ['statusline_snapshot_missing_rate_limits', /Waiting for limit fields/, 'sourceDoctor'],
+    ['snapshot_dir_too_many_files', /Snapshot incomplete/, 'sourceDoctor'],
+    ['snapshot_too_large', /64 KiB/, 'sourceDoctor'],
     ['codex_probe_disabled', /Native probe is off/, 'openSettings:codexProbe'],
     ['codex_cli_not_found', /Codex CLI not found/, 'refresh'],
     ['codex_probe_no_response', /Native status blocked/, 'sourceDoctor'],

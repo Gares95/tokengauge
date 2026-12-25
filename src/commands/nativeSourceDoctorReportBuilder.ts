@@ -1,16 +1,13 @@
 import { readStatsCacheCandidates as defaultReadStatsCacheCandidates } from '../adapters/claudeCode/ClaudeStatsCacheSource';
 import type { CodexProbeAttemptSnapshot } from '../adapters/codex/CodexProbeAttemptRecorder';
 import type { CodexProbeRetentionDiagnosticsSnapshot } from '../cockpit/CodexProbeRetentionGate';
-import {
-  MAX_SNAPSHOT_FILES,
-  resolveStatuslineSnapshotPath,
-  SNAPSHOT_FILE_PATTERN,
-} from '../cockpit/gatherNativeCockpitCandidates';
+import { resolveStatuslineSnapshotPath } from '../cockpit/gatherNativeCockpitCandidates';
 import type { CockpitLoopDiagnosticsSnapshot } from '../cockpit/NativeStatusRefreshLoop';
 import {
   codexProbeVisibleForCockpit,
   resolveProviderCardVisibility,
 } from '../cockpit/providerCardVisibility';
+import type { readConfiguredSnapshot } from '../cockpit/readConfiguredSnapshot';
 import { resolveClaudeSnapshotPathSetting } from '../config/claudeSnapshotPathSetting';
 import { buildNativeSourceDoctorReport } from '../core/sourceDoctor/NativeSourceDoctor';
 import type {
@@ -51,11 +48,7 @@ export interface NativeSourceDoctorReportBuilderDeps {
   readonly now: () => Date;
   readonly homedir: () => string;
   readonly join: (...parts: string[]) => string;
-  readonly readFile: (location: string) => string;
-  readonly isDirectory: (location: string) => boolean;
-  readonly listDir: (location: string) => readonly string[];
-  readonly fileMtimeMs: (location: string) => number | undefined;
-  readonly isFile: (location: string) => boolean;
+  readonly readSnapshot: typeof readConfiguredSnapshot;
   readonly readStatsCacheCandidates?: typeof defaultReadStatsCacheCandidates;
   readonly platform: NodeJS.Platform;
 }
@@ -120,6 +113,9 @@ export async function buildNativeSourceDoctorReportFromHost(
     deps.inspectClaudeSnapshotScope(),
     deps.inspectClaudeSnapshotPerMachineScope(),
   );
+  const observation = statuslinePath
+    ? await deps.readSnapshot(statuslinePath, hasher, deps.now)
+    : undefined;
   const codexState = deps.codexProbeState();
   return buildNativeSourceDoctorReport({
     generatedAtMs: deps.now().getTime(),
@@ -131,22 +127,7 @@ export async function buildNativeSourceDoctorReportFromHost(
       visible: cardVisibility.claude,
       configuredLocation: statuslinePath,
       statsCacheLocation: statsCachePath,
-      readFile: deps.readFile,
-      isDirectory: deps.isDirectory,
-      listDir: (location) => {
-        const out: Array<{ name: string; mtimeMs: number }> = [];
-        for (const name of deps.listDir(location)) {
-          if (!SNAPSHOT_FILE_PATTERN.test(name)) continue;
-          if (out.length >= MAX_SNAPSHOT_FILES) break;
-          const child = deps.join(location, name);
-          if (!deps.isFile(child)) continue;
-          const mtimeMs = deps.fileMtimeMs(child);
-          if (mtimeMs !== undefined) out.push({ name, mtimeMs });
-        }
-        return out;
-      },
-      join: deps.join,
-      hasher,
+      observation,
       now: deps.now,
       readStatsCacheCandidates: deps.readStatsCacheCandidates ?? defaultReadStatsCacheCandidates,
       platform: deps.platform,

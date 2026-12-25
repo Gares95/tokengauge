@@ -1,14 +1,6 @@
 import { readStatsCacheCandidates as defaultReadStatsCacheCandidates } from '../../adapters/claudeCode/ClaudeStatsCacheSource';
-import type { IdHasher } from '../../security/IdHasher';
-import {
-  readSnapshotDirectoryCandidate,
-  type SnapshotDirEntry,
-  type SnapshotDirectoryStatus,
-} from '../cockpit/readSnapshotDirectory';
-import {
-  readStatuslineSnapshotCandidate,
-  type StatuslineSnapshotStatus,
-} from '../cockpit/readStatuslineSnapshot';
+import type { DirectoryObservation, SnapshotObservation } from '../cockpit/readSnapshotDirectory';
+import type { StatuslineSnapshotStatus } from '../cockpit/readStatuslineSnapshot';
 import type { SourceCandidate } from '../cockpit/SourcePriorityResolver';
 import { classifyWriterFreshness } from '../cockpit/writerTimestampFreshness';
 import type { NativeSourceDoctorFinding, NativeSourceDoctorProviderReport } from './types';
@@ -17,11 +9,7 @@ export interface ClaudeNativeSourceDoctorInput {
   readonly visible: boolean;
   readonly configuredLocation?: string;
   readonly statsCacheLocation?: string;
-  readonly readFile: (location: string) => string;
-  readonly isDirectory: (location: string) => boolean;
-  readonly listDir: (location: string) => readonly SnapshotDirEntry[];
-  readonly join: (...parts: string[]) => string;
-  readonly hasher: IdHasher;
+  readonly observation?: SnapshotObservation;
   readonly now: () => Date;
   readonly readStatsCacheCandidates?: typeof defaultReadStatsCacheCandidates;
   // The extension host's platform, for the other-system path hint only.
@@ -144,25 +132,110 @@ function singleFileFinding(
   }
 }
 
-function directoryFinding(
-  status: SnapshotDirectoryStatus,
-  activeWriters: number,
-  candidate: SourceCandidate | undefined,
-): NativeSourceDoctorFinding {
-  const facts = [
-    { name: 'snapshot mode', value: 'directory' },
-    { name: 'active writers', value: activeWriters },
-  ];
-  switch (status) {
-    case 'snapshot_dir_loaded':
+function bucket(value: number): string {
+  if (value === 0) return '0';
+  if (value === 1) return '1';
+  if (value <= 32) return '2–32';
+  if (value <= 256) return '33–256';
+  if (value <= 1024) return '257–1024';
+  return '>1024';
+}
+
+function oversizeFinding(facts: { name: string; value: string }[]): NativeSourceDoctorFinding {
+  return {
+    ruleId: 'doctor_claude_snapshot_too_large',
+    severity: 'blocked',
+    title: 'Claude snapshot exceeds 64 KiB',
+    message: 'The reader rejected an oversized snapshot. No new usage value was computed.',
+    action: 'Check the configured output and regenerate it using the documented statusLine writer.',
+    facts,
+  };
+}
+
+function directoryFinding(result: DirectoryObservation): NativeSourceDoctorFinding {
+  const facts = [{ name: 'snapshot mode', value: 'directory' }];
+  if (result.presence !== undefined)
+    facts.push({ name: 'active writers', value: bucket(result.presence) });
+  if (result.historical !== undefined)
+    facts.push({ name: 'historical files', value: bucket(result.historical) });
+  if (result.futureDated !== undefined)
+    facts.push({ name: 'future-dated files', value: bucket(result.futureDated) });
+  if ('freshness' in result && result.freshness)
+    facts.push({ name: 'snapshot freshness', value: result.freshness });
+  if ('timestampCause' in result && result.timestampCause)
+    facts.push({ name: 'writer timestamp', value: result.timestampCause });
+  switch (result.status) {
+    case 'snapshot_too_large':
+      return oversizeFinding(facts);
+    case 'snapshot_dir_too_many_entries':
+    case 'snapshot_dir_too_many_files':
+    case 'snapshot_dir_too_many_active':
+    case 'snapshot_dir_scan_incomplete':
+    case 'snapshot_dir_unusable': {
+      const [ruleId, title, action] = (
+        {
+          snapshot_dir_too_many_entries: [
+            'doctor_claude_snapshot_directory_too_many_entries',
+            'Too many directory entries',
+            'Choose a dedicated snapshot directory with at most 4,096 entries.',
+          ],
+          snapshot_dir_too_many_files: [
+            'doctor_claude_snapshot_directory_too_many_files',
+            'Too many matching snapshots',
+            'Move inactive snapshots elsewhere until at most 1,026 matching files remain.',
+          ],
+          snapshot_dir_too_many_active: [
+            'doctor_claude_snapshot_directory_too_many_active',
+            'Too many active writers',
+            'Close unused sessions and wait 90 seconds for at most 32 writers to remain.',
+          ],
+          snapshot_dir_scan_incomplete: [
+            'doctor_claude_snapshot_directory_scan_incomplete',
+            'Snapshot metadata scan incomplete',
+            'Check permissions and try a smaller directory on the local filesystem within the 500 ms scan budget.',
+          ],
+          snapshot_dir_unusable: [
+            'doctor_claude_snapshot_directory_unusable',
+            'Active snapshots are unusable',
+            'Check file permissions and refresh Claude Code with the documented writer.',
+          ],
+        } as const
+      )[result.status];
       return {
-        ruleId: 'doctor_claude_snapshot_directory_loaded',
-        severity: 'ok',
-        title: 'Claude snapshot directory has one active writer',
-        message:
-          'A recent per-session snapshot parsed safely and exposes recognized limit windows.',
-        facts: [...facts, { name: 'recognized windows', value: windowsOf(candidate) }],
+        ruleId,
+        title,
+        action,
+        severity: 'blocked',
+        message: 'No new limit value could be determined safely.',
+        facts,
       };
+    }
+    case 'snapshot_dir_loaded':
+    case 'snapshot_dir_multi_writer': {
+      const multiple = result.status === 'snapshot_dir_multi_writer';
+      const action =
+        result.freshness === 'unknown'
+          ? 'Check writer timestamps and clock synchronization on this host.'
+          : result.freshness === 'stale'
+            ? 'Refresh each contributing Claude Code session to update the writer timestamps.'
+            : multiple
+              ? 'Close idle Claude Code sessions if only one writer should be active.'
+              : undefined;
+      return {
+        ruleId: multiple
+          ? 'doctor_claude_snapshot_directory_multi_writer'
+          : 'doctor_claude_snapshot_directory_loaded',
+        severity: multiple || result.freshness !== 'fresh' ? 'warning' : 'ok',
+        title: multiple
+          ? 'Multiple active Claude statusLine writers are visible'
+          : 'Claude snapshot directory has one active writer',
+        message: multiple
+          ? 'Session-specific fields are muted. Freshness reflects every contributing writer.'
+          : 'The snapshot parsed safely. Its writer timestamp determines freshness.',
+        action,
+        facts: [...facts, { name: 'recognized windows', value: windowsOf(result.candidate) }],
+      };
+    }
     case 'snapshot_dir_missing_rate_limits':
       return {
         ruleId: 'doctor_claude_snapshot_directory_missing_rate_limits',
@@ -173,17 +246,6 @@ function directoryFinding(
         action:
           'Send a Claude Code response in the active CLI session and wait for the statusLine writer to refresh.',
         facts,
-      };
-    case 'snapshot_dir_multi_writer':
-      return {
-        ruleId: 'doctor_claude_snapshot_directory_multi_writer',
-        severity: 'warning',
-        title: 'Multiple active Claude statusLine writers are visible',
-        message:
-          'TokenGauge will show a conservative account-level limit state and mute session-specific fields.',
-        action:
-          'Close idle Claude Code sessions or use per-session snapshots intentionally when multiple sessions are active.',
-        facts: [...facts, { name: 'recognized windows', value: windowsOf(candidate) }],
       };
     case 'snapshot_dir_no_active_writer':
       return {
@@ -271,12 +333,17 @@ export function checkClaudeNativeSource(
       action:
         'Run TokenGauge: Configure Cockpit and set the Claude statusLine snapshot output location.',
     });
-  } else if (input.isDirectory(configured)) {
-    const result = readSnapshotDirectoryCandidate(configured, input);
-    findings.push(directoryFinding(result.status, result.activeWriters, result.candidate));
+  } else if (input.observation?.mode === 'directory') {
+    findings.push(directoryFinding(input.observation));
+  } else if (input.observation?.status === 'snapshot_too_large') {
+    findings.push(oversizeFinding([{ name: 'snapshot mode', value: 'single file' }]));
   } else {
-    const result = readStatuslineSnapshotCandidate(configured, input);
-    const finding = singleFileFinding(result.status, result.candidate, input.now().getTime());
+    const result = input.observation;
+    const finding = singleFileFinding(
+      result?.status ?? 'statusline_snapshot_missing',
+      result?.candidate,
+      input.now().getTime(),
+    );
     const otherSystem =
       finding.ruleId === 'doctor_claude_snapshot_missing' &&
       otherSystemPathForm(configured, input.platform) !== undefined;

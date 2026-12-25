@@ -29,7 +29,18 @@ to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 
 ### Fixed
 
-- Claude limit values now age from the statusLine writer's own timestamp instead of from the moment TokenGauge re-read the snapshot, so an idle Claude Code session reads stale after about 5 minutes instead of looking live indefinitely; a new message can restore fresh status when its snapshot supports the displayed values. A writer timestamp that is missing, invalid, or more than 5 seconds ahead of VS Code's clock now shows the last-known value with unknown freshness, a merged multi-session value is never fresher than its oldest sample, a newer snapshot reporting a lower value in the same usage window no longer refreshes the freshness of a higher value TokenGauge keeps, the status bar marks stale values `(last known)` like the card, and, in single-file mode, the Source Doctor applies the same freshness rule and reports which timestamp problem it found.
+- A live Claude session can now be found among historical files regardless of
+  listing order. TokenGauge checks up to 4,096 directory entries and 1,026 matching
+  names, with eight metadata checks at a time. It reads up to 32 active snapshots,
+  newest first, breaking ties by filename. The active window spans the last
+  90 seconds through 5 seconds ahead. TokenGauge never deletes snapshot files.
+  An incomplete scan gives no new value. Run Source Doctor to check the cause.
+  For too many entries or matches, move inactive files to another directory.
+  For too many writers, close unused sessions. For an unreadable directory or
+  a metadata scan reaching 500 ms, check permissions and try a smaller local
+  directory. For unusable files or snapshots over 64 KiB in either mode, check
+  the writer output and regenerate the snapshot.
+- Claude limit values now age from the statusLine writer's own timestamp instead of from the moment TokenGauge re-read the snapshot, so an idle Claude Code session reads stale after about 5 minutes instead of looking live indefinitely; a new message can restore fresh status when its snapshot supports the displayed values. A writer timestamp that is missing, invalid, or more than 5 seconds ahead of VS Code's clock now shows the last-known value with unknown freshness, a merged multi-session value is never fresher than its oldest sample, a newer snapshot reporting a lower value in the same usage window no longer refreshes the freshness of a higher value TokenGauge keeps, the status bar marks stale values `(last known)` like the card, and in both snapshot modes the Source Doctor applies the same freshness rule and reports which timestamp problem it found.
 - A weekly-only Codex account now keeps its last-known weekly value as a degraded meter after a failed probe, instead of falling back to an unavailable card and dropping the value from the status bar.
 - A refresh still in flight when a settings change rebuilt the cockpit no longer overwrites the rebuilt cockpit or the status bar with results from the old configuration.
 - Turning the Codex probe off, or changing another setting that rebuilds the cockpit (such as hiding a provider card or changing the poll interval), now cancels a Codex probe in progress and asks the process TokenGauge started for it to end: on Linux and macOS its whole process group while that process is still running, on Windows only that process. Cockpit Diagnostics and the Source Doctor report that cleanup as pending while they wait, as confirmed only once they see it happen, and as unconfirmed if they cannot see it within about 2 seconds; a process left behind by a launcher that already exited, or a helper that detaches into its own session, may continue running, and a request already sent to the provider may still complete.

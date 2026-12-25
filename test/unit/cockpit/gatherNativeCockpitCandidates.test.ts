@@ -1,3 +1,5 @@
+import { evaluateActiveWriters } from '../../../src/core/cockpit/readSnapshotDirectory';
+import { readStatuslineSnapshotCandidate } from '../../../src/core/cockpit/readStatuslineSnapshot';
 // The per-agent native candidate gatherer
 // + the builder's blocker-reason override that surfaces the honest closed-set
 // reasons (statusline_snapshot_not_configured / codex_probe_disabled) on the
@@ -87,20 +89,20 @@ suite('ResolveStatuslineSnapshotPath (native-only: the configured file path)', (
     assert.equal(path, '/var/~weird/snapshot.json');
   });
 
-  test('The configured explicit path is the one read by the gatherer', () => {
+  test('The configured explicit path is the one read by the gatherer', async () => {
     const explicit = '/exact/explicit-snapshot.json';
     const resolved = resolveStatuslineSnapshotPath({ statuslineSnapshotPath: explicit, join });
     assert.equal(resolved, explicit);
 
     const readPaths: string[] = [];
-    gatherNativeCockpitCandidates({
+    await gatherNativeCockpitCandidates({
       statuslineSnapshotPath: resolved,
       statsCachePath: '/missing/stats-cache.json',
       hasher,
       now,
-      readFile: (p) => {
+      readSnapshot: async (p) => {
         readPaths.push(p);
-        throw new Error('ENOENT');
+        return { mode: 'file', status: 'statusline_snapshot_missing' };
       },
       readStatsCache: () => [],
       codexProbeEnabled: false,
@@ -156,13 +158,13 @@ suite('Snapshot_writer_collision is a member of the closed reason set', () => {
 });
 
 suite('GatherNativeCockpitCandidates', () => {
-  test('No snapshot path → emits the statusline_snapshot_not_configured blocker', () => {
-    const candidates = gatherNativeCockpitCandidates({
+  test('No snapshot path → emits the statusline_snapshot_not_configured blocker', async () => {
+    const candidates = await gatherNativeCockpitCandidates({
       statuslineSnapshotPath: undefined,
       statsCachePath: '/missing/stats-cache.json',
       hasher,
       now,
-      readFile: () => {
+      readSnapshot: async () => {
         throw new Error('should not be read');
       },
       readStatsCache: () => [],
@@ -177,13 +179,13 @@ suite('GatherNativeCockpitCandidates', () => {
     assert.equal(claudeBlocker.session, undefined);
   });
 
-  test('Codex probe disabled → emits the codex_probe_disabled blocker', () => {
-    const candidates = gatherNativeCockpitCandidates({
+  test('Codex probe disabled → emits the codex_probe_disabled blocker', async () => {
+    const candidates = await gatherNativeCockpitCandidates({
       statuslineSnapshotPath: undefined,
       statsCachePath: '/missing/stats-cache.json',
       hasher,
       now,
-      readFile: () => {
+      readSnapshot: async () => {
         throw new Error('nope');
       },
       readStatsCache: () => [],
@@ -195,13 +197,13 @@ suite('GatherNativeCockpitCandidates', () => {
     assert.equal(codexBlocker.scope.provider, 'openai');
   });
 
-  test('Codex probe enabled → NO codex blocker (the loop supplies the live candidate)', () => {
-    const candidates = gatherNativeCockpitCandidates({
+  test('Codex probe enabled → NO codex blocker (the loop supplies the live candidate)', async () => {
+    const candidates = await gatherNativeCockpitCandidates({
       statuslineSnapshotPath: undefined,
       statsCachePath: '/missing/stats-cache.json',
       hasher,
       now,
-      readFile: () => {
+      readSnapshot: async () => {
         throw new Error('nope');
       },
       readStatsCache: () => [],
@@ -210,20 +212,19 @@ suite('GatherNativeCockpitCandidates', () => {
     assert.ok(candidates.every((c) => c.scope.agent !== 'codex'));
   });
 
-  test('Hidden Claude skips cockpit stats-cache and statusline read seams', () => {
+  test('Hidden Claude skips cockpit stats-cache and statusline read seams', async () => {
     let readFileCalls = 0;
     let readStatsCacheCalls = 0;
-    let isDirectoryCalls = 0;
-    let listDirCalls = 0;
+
     const diagnostics: string[] = [];
 
-    const candidates = gatherNativeCockpitCandidates({
+    const candidates = await gatherNativeCockpitCandidates({
       claudeVisible: false,
       statuslineSnapshotPath: '/configured/statusline.json',
       statsCachePath: '/configured/stats-cache.json',
       hasher,
       now,
-      readFile: () => {
+      readSnapshot: async () => {
         readFileCalls += 1;
         throw new Error('should not read statusline when hidden');
       },
@@ -231,15 +232,6 @@ suite('GatherNativeCockpitCandidates', () => {
         readStatsCacheCalls += 1;
         return [];
       },
-      isDirectory: () => {
-        isDirectoryCalls += 1;
-        return true;
-      },
-      listDir: () => {
-        listDirCalls += 1;
-        return [];
-      },
-      join: (...parts) => parts.join('/'),
       diagnostics: {
         record: (entry) => diagnostics.push(entry.status),
       },
@@ -248,8 +240,6 @@ suite('GatherNativeCockpitCandidates', () => {
 
     assert.equal(readStatsCacheCalls, 0, 'hidden Claude must not read stats-cache');
     assert.equal(readFileCalls, 0, 'hidden Claude must not read statusline snapshots');
-    assert.equal(isDirectoryCalls, 0, 'hidden Claude must not inspect directory mode');
-    assert.equal(listDirCalls, 0, 'hidden Claude must not list snapshot directories');
     assert.deepEqual(diagnostics, [], 'hidden Claude should not emit statusline diagnostics');
     assert.ok(
       candidates.some((candidate) => candidate.scope.agent === 'codex'),
@@ -257,14 +247,14 @@ suite('GatherNativeCockpitCandidates', () => {
     );
   });
 
-  test('Hidden Codex omits the disabled blocker from cockpit candidates', () => {
-    const candidates = gatherNativeCockpitCandidates({
+  test('Hidden Codex omits the disabled blocker from cockpit candidates', async () => {
+    const candidates = await gatherNativeCockpitCandidates({
       codexVisible: false,
       statuslineSnapshotPath: undefined,
       statsCachePath: '/missing/stats-cache.json',
       hasher,
       now,
-      readFile: () => {
+      readSnapshot: async () => {
         throw new Error('nope');
       },
       readStatsCache: () => [],
@@ -277,14 +267,14 @@ suite('GatherNativeCockpitCandidates', () => {
     );
   });
 
-  test('A missing snapshot file does not throw and yields no claude limit candidate', () => {
-    const candidates = gatherNativeCockpitCandidates({
+  test('A missing snapshot file does not throw and yields no claude limit candidate', async () => {
+    const candidates = await gatherNativeCockpitCandidates({
       statuslineSnapshotPath: '/configured/but-missing.json',
       statsCachePath: '/missing/stats-cache.json',
       hasher,
       now,
-      readFile: () => {
-        throw new Error('ENOENT');
+      readSnapshot: async () => {
+        return { mode: 'file', status: 'statusline_snapshot_missing' };
       },
       readStatsCache: () => [],
       codexProbeEnabled: false,
@@ -369,21 +359,25 @@ suite('GatherNativeCockpitCandidates — snapshot directory dispatch', () => {
       },
     });
 
-  function gatherDir(entries: Array<{ name: string; mtimeMs: number; body: string }>) {
+  async function gatherDir(entries: Array<{ name: string; mtimeMs: number; body: string }>) {
     const statuses: string[] = [];
-    const candidates = gatherNativeCockpitCandidates({
+    const candidates = await gatherNativeCockpitCandidates({
       statuslineSnapshotPath: '/cfg/snapshots',
       statsCachePath: '/none/stats-cache.json',
       hasher,
       now,
-      readFile: (p) => {
-        const hit = entries.find((e) => `/cfg/snapshots/${e.name}` === p);
-        if (!hit) throw new Error('missing');
-        return hit.body;
+      readSnapshot: async (path) => {
+        assert.equal(path, '/cfg/snapshots');
+        return {
+          mode: 'directory',
+          ...evaluateActiveWriters(
+            entries.map((entry) => entry.body),
+            hasher,
+            NOW.getTime(),
+          ),
+        };
       },
-      isDirectory: (p) => p === '/cfg/snapshots',
-      listDir: () => entries.map(({ name, mtimeMs }) => ({ name, mtimeMs })),
-      join: (...parts: string[]) => parts.join('/'),
+      readStatsCache: () => [],
       diagnostics: {
         record: (e) => {
           if (e.ruleId === 'statusline-snapshot') statuses.push(e.status);
@@ -394,8 +388,8 @@ suite('GatherNativeCockpitCandidates — snapshot directory dispatch', () => {
     return { candidates, statuses };
   }
 
-  test('A directory path routes to per-session mode and merges two active writers', () => {
-    const { candidates, statuses } = gatherDir([
+  test('A directory path routes to per-session mode and merges two active writers', async () => {
+    const { candidates, statuses } = await gatherDir([
       {
         name: `${DIR_WS}-1111111111111111.json`,
         mtimeMs: NOW.getTime() - 5_000,
@@ -417,8 +411,8 @@ suite('GatherNativeCockpitCandidates — snapshot directory dispatch', () => {
     assert.ok(candidates.some((c) => c.unavailableReason === 'codex_probe_disabled'));
   });
 
-  test('A directory with one active writer yields that session, status loaded', () => {
-    const { candidates, statuses } = gatherDir([
+  test('A directory with one active writer yields that session, status loaded', async () => {
+    const { candidates, statuses } = await gatherDir([
       {
         name: `${DIR_WS}-1111111111111111.json`,
         mtimeMs: NOW.getTime() - 5_000,
@@ -431,23 +425,22 @@ suite('GatherNativeCockpitCandidates — snapshot directory dispatch', () => {
     assert.equal(claude?.unavailableReason, undefined);
   });
 
-  test('A FILE path (isDirectory false) keeps the legacy single-file reader', () => {
+  test('A FILE path (isDirectory false) keeps the legacy single-file reader', async () => {
     const statuses: string[] = [];
     const body = dirBody('1111111111111111', 55);
-    const candidates = gatherNativeCockpitCandidates({
+    const candidates = await gatherNativeCockpitCandidates({
       statuslineSnapshotPath: '/cfg/statusline-snapshot.json',
       statsCachePath: '/none/stats-cache.json',
       hasher,
       now,
-      readFile: (p) => {
-        if (p !== '/cfg/statusline-snapshot.json') throw new Error('missing');
-        return body;
+      readSnapshot: async (path) => {
+        assert.equal(path, '/cfg/statusline-snapshot.json');
+        return {
+          mode: 'file',
+          ...readStatuslineSnapshotCandidate(path, { readFile: () => body, hasher, now }),
+        };
       },
-      isDirectory: () => false,
-      listDir: () => {
-        throw new Error('must not be called in single-file mode');
-      },
-      join: (...parts: string[]) => parts.join('/'),
+      readStatsCache: () => [],
       diagnostics: {
         record: (e) => {
           if (e.ruleId === 'statusline-snapshot') statuses.push(e.status);

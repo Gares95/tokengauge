@@ -1,12 +1,10 @@
 // Pins single-file parity for one writer observation with no stability-gate
-// history: the Doctor, the cockpit resolver and the shared classifier must agree
-// on the same snapshot at the same instant. Two differences are intentional and
-// therefore not compared here: directory-mode Doctor findings use file
-// modification time, and the cockpit can show an older retained value as stale
-// while the Doctor reports the current observation fresh.
+// history. The cockpit can retain older evidence after a lower usage reading.
+
 import * as assert from 'node:assert/strict';
 import { snapshotToCockpitCandidate } from '../../../src/core/cockpit/ClaudeStatuslineCockpitSource';
 import type { CockpitField } from '../../../src/core/cockpit/CockpitState';
+import { readStatuslineSnapshotCandidate } from '../../../src/core/cockpit/readStatuslineSnapshot';
 import { resolve } from '../../../src/core/cockpit/SourcePriorityResolver';
 import {
   classifyWriterFreshness,
@@ -45,11 +43,14 @@ function doctorClass(timestamp: string | undefined, nowMs: number): FreshnessCla
     visible: true,
     configuredLocation: '/configured/source',
     statsCacheLocation: '/configured/stats',
-    readFile: () => JSON.stringify(snapshotWith(timestamp)),
-    isDirectory: () => false,
-    listDir: () => [],
-    join: (...parts: string[]) => parts.join('/'),
-    hasher,
+    observation: {
+      mode: 'file',
+      ...readStatuslineSnapshotCandidate('/configured/source', {
+        readFile: () => JSON.stringify(snapshotWith(timestamp)),
+        hasher,
+        now: () => new Date(nowMs),
+      }),
+    },
     now: () => new Date(nowMs),
     readStatsCacheCandidates: () => [],
     platform: 'linux',

@@ -92,16 +92,43 @@ Workspace value overrides it (use **Preferences: Open Remote Settings (JSON)**).
 For several concurrent Claude Code sessions in WSL, write one snapshot per
 session: pass `--dir /home/YOUR_USER/.tokengauge/claude/statusline-snapshots`
 in `statusLine.command` and point
-`tokenGauge.claude.statuslineSnapshotPath` at that same directory.
+`tokenGauge.claude.statuslineSnapshotPathPerMachine` at that same directory.
 
-Directory-mode behavior (same on every platform): TokenGauge reads only that
-exact directory, non-recursively; it considers up to 32 hash-named snapshot
-files; it treats files rewritten within about 90 seconds as active; and it
-never deletes snapshot files. Filenames are derived from hashed identifiers —
+TokenGauge reads only that exact directory, non-recursively. It treats files
+rewritten within about 90 seconds as active and never deletes snapshot files. Filenames are derived from hashed identifiers —
 no raw session or workspace value appears on disk. Directory mode is
 poll-only — updates appear on the next poll (at most about 15 seconds), while
 single-file mode also watches the exact configured file. Both modes were
 executed against the live readers during WSL setup validation.
+
+### When a snapshot scan is incomplete
+
+TokenGauge checks up to 4,096 directory entries, including unrelated names.
+It checks file metadata for up to 1,026 matching names, eight at a time.
+Only regular files with the writer's hash-based names qualify. The directory
+itself may be a link. TokenGauge skips linked entries and compares the opened
+file's identity with the earlier check. These checks cannot guarantee that a
+file stays unchanged while another program writes to it.
+
+Files modified within the last 90 seconds count as active, including files
+dated up to 5 seconds ahead. Check the system clock if files appear further
+ahead. TokenGauge reads up to 32 active snapshots, newest first, breaking ties
+by filename. A torn or unreadable active file still counts toward session
+presence. With multiple active writers, session details stay hidden and
+the oldest contributing sample limits freshness.
+
+Run **TokenGauge: Run Source Doctor** for the reason. A limit stops the new
+reading. TokenGauge never merges an arbitrary subset or deletes snapshot files.
+A previous reading may remain visible as last known.
+
+| Source Doctor finding | What to do |
+|---|---|
+| Too many directory entries | Choose a dedicated snapshot directory and point both the writer and TokenGauge to it. |
+| Too many matching snapshots | Move inactive snapshots elsewhere. |
+| Too many active writers | Close unused sessions and wait 90 seconds. |
+| Metadata scan incomplete | Check permissions. If listing and metadata checks take 500 ms or more, try a smaller directory on the local filesystem. |
+| Directory unreadable or active snapshots unusable | Check the path and read permissions in this window. Run Claude Code again with the documented writer. |
+| Snapshot exceeds 64 KiB | Check the writer output and regenerate the snapshot. The limit applies in both modes. |
 
 ## Filesystem placement and `/mnt/<drive>` caveat
 

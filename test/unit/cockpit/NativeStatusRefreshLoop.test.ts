@@ -1,3 +1,4 @@
+import { readStatuslineSnapshotCandidate } from '../../../src/core/cockpit/readStatuslineSnapshot';
 // the live-update loop tests.
 //
 // These pin the non-negotiable boundaries of the refresh loop:
@@ -2068,15 +2069,22 @@ suite('NativeStatusRefreshLoop — writer-anchored freshness through the real pi
         watcherFactory: (): CockpitWatcherLike => new FakeWatcher(),
         gatherCandidates: async (): Promise<readonly SourceCandidate[]> => {
           const out = gate.step(
-            gatherNativeCockpitCandidates({
+            await gatherNativeCockpitCandidates({
               statuslineSnapshotPath: EXACT_PATH,
               statsCachePath: '/home/u/.claude/stats-cache.json',
               hasher,
               now: clock.now,
-              readFile: (path: string): string => {
-                if (path === EXACT_PATH) return file.body;
-                throw new Error('ENOENT');
-              },
+              readSnapshot: async (path) => ({
+                mode: 'file',
+                ...readStatuslineSnapshotCandidate(path, {
+                  readFile: (p) => {
+                    if (p === EXACT_PATH) return file.body;
+                    throw new Error('ENOENT');
+                  },
+                  hasher,
+                  now: clock.now,
+                }),
+              }),
               readStatsCache: () => [],
               codexProbeEnabled: false,
               codexVisible: false,

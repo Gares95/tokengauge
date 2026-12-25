@@ -13,55 +13,17 @@
 // refreshes its own file on every statusLine update, so "how many sessions are
 // active" becomes a bounded mtime check — no interleave inference needed.
 //
-// Privacy / scope guarantees:
-//  - ONLY the explicitly configured directory is listed — never a `.claude`
-//    root, never recursive, never another location.
-//  - Only files matching the strict hash-derived name pattern are read, capped
-//    at MAX_SNAPSHOT_FILES; filenames carry HASHES (the writer derives them),
-//    never raw paths or raw session ids, and no filename is ever surfaced in
-//    UI/diagnostics (statuses are closed strings; the count is not identity).
-//  - Every file body goes through the SAME strict `.strict()` snapshot schema,
-//    hashing, and Redactor backstop as single-file mode
-//    (snapshotToCockpitCandidate) — a leaky payload fails closed per file.
-//  - No log/transcript/prompt parsing; these are the same statusLine snapshots,
-//    just one per session.
-//
-// Pure: filesystem access is injected (listDir/readFile/join); the module does
-// no I/O of its own and is fully unit-testable.
+// The async scanner filters names and bounds reads before this pure merge.
+// A recent file still establishes presence when its body is unusable.
 
 import type { IdHasher } from '../../security/IdHasher';
 import { snapshotToCockpitCandidate } from './ClaudeStatuslineCockpitSource';
+import type { StatuslineSnapshotReadResult } from './readStatuslineSnapshot';
 import type { SourceCandidate } from './SourcePriorityResolver';
-
-// How recently a per-session snapshot must have been rewritten (mtime) for its
-// session to count as an ACTIVE writer. Claude Code refreshes the statusLine
-// every few seconds while a session is open (the owner's config uses 5s), so
-// 90s is ~18 refresh intervals of margin — tolerant of throttling — while
-// keeping close-a-session recovery consistent with the single-file interleave
-// window ("clears within about a minute and a half"). Every tick re-evaluates
-// mtimes, so a manual Refresh prunes expired writers immediately.
-export const ACTIVE_WRITER_TTL_MS = 90_000;
-
-// Hard cap on per-session files considered per tick — bounds I/O and rules out
-// unbounded directory scans by construction.
-export const MAX_SNAPSHOT_FILES = 32;
-
-// The ONLY filenames directory mode will read: `<hex>-<hex>.json`, both parts
-// hash-derived by the writer (workspace hash + session id hash). Anything else
-// in the directory is ignored, unread.
-export const SNAPSHOT_FILE_PATTERN = /^[0-9a-f]{8,64}-[0-9a-f]{8,64}\.json$/;
-
-export interface SnapshotDirEntry {
-  readonly name: string;
-  readonly mtimeMs: number;
-}
+import type { DirectoryFailure } from './scanSnapshotDirectory';
+import { classifyWriterFreshness, type WriterFreshness } from './writerTimestampFreshness';
 
 export type SnapshotDirectoryStatus =
-  // The directory could not be listed (deleted / permissions) — treated like a
-  // missing snapshot so the gate's after-valid retention applies.
-  | 'snapshot_dir_unreadable'
-  // No per-session file was rewritten within the active TTL (all sessions
-  // closed/idle-beyond-TTL, or none ever wrote) — no active writer.
   | 'snapshot_dir_no_active_writer'
   // Exactly one active writer with usable rate-limit windows — the Live path.
   | 'snapshot_dir_loaded'
@@ -74,22 +36,33 @@ export type SnapshotDirectoryStatus =
 export interface SnapshotDirectoryReadResult {
   readonly status: SnapshotDirectoryStatus;
   readonly candidate?: SourceCandidate;
-  // How many active per-session snapshots parsed cleanly this tick. A bounded
-  // small integer — carries no identity.
+  // Zero when none parsed. Presence still counts unusable sessions.
+  readonly presence: number;
+  readonly freshness?: WriterFreshness;
+  readonly timestampCause?: 'missing or invalid' | 'ahead of local clock';
   readonly activeWriters: number;
 }
 
-export interface ReadSnapshotDirectoryDeps {
-  // Lists the configured directory's plain files (name + mtime). MUST throw (or
-  // be undefined-safe at the call site) when the directory is unreadable. The
-  // production lister already pattern-filters and caps, but this module
-  // re-applies both — defence in depth, and the pure tests exercise it.
-  readonly listDir: (path: string) => readonly SnapshotDirEntry[];
-  readonly readFile: (path: string) => string;
-  readonly join: (...parts: string[]) => string;
-  readonly hasher: IdHasher;
-  readonly now: () => Date;
-}
+export type DirectoryObservation = {
+  mode: 'directory';
+  historical?: number;
+  futureDated?: number;
+} & (
+  | SnapshotDirectoryReadResult
+  | {
+      status: DirectoryFailure | 'snapshot_too_large' | 'snapshot_dir_unusable';
+      presence?: number;
+      activeWriters?: number;
+      candidate?: never;
+    }
+);
+
+export type SnapshotObservation =
+  | DirectoryObservation
+  | ({ mode: 'file' } & (
+      | StatuslineSnapshotReadResult
+      | { status: 'snapshot_too_large'; candidate?: never }
+    ));
 
 function windowOf(
   c: SourceCandidate,
@@ -170,46 +143,44 @@ function mergeActiveWriters(candidates: readonly SourceCandidate[]): SourceCandi
   };
 }
 
-export function readSnapshotDirectoryCandidate(
-  dirPath: string,
-  deps: ReadSnapshotDirectoryDeps,
+export function evaluateActiveWriters(
+  bodies: readonly (string | undefined)[],
+  hasher: IdHasher,
+  nowMs: number,
 ): SnapshotDirectoryReadResult {
-  const nowMs = deps.now().getTime();
-
-  let entries: readonly SnapshotDirEntry[];
-  try {
-    entries = deps.listDir(dirPath);
-  } catch {
-    return { status: 'snapshot_dir_unreadable', activeWriters: 0 };
-  }
-
-  // Strict pattern + TTL + cap (newest first, so the cap can never evict a
-  // fresher writer in favor of a staler one).
-  const active = entries
-    .filter((e) => SNAPSHOT_FILE_PATTERN.test(e.name))
-    .filter((e) => nowMs - e.mtimeMs <= ACTIVE_WRITER_TTL_MS)
-    .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, MAX_SNAPSHOT_FILES);
-
+  const presence = bodies.length;
   const parsed: SourceCandidate[] = [];
-  for (const entry of active) {
-    // A torn/mid-rename or leaky file fails closed for THIS file only — it is
-    // not counted as a writer this tick (it will parse on the next rewrite).
+  let freshness: WriterFreshness = 'fresh';
+  let timestampCause: SnapshotDirectoryReadResult['timestampCause'];
+  for (const raw of bodies) {
+    if (raw === undefined) continue;
     try {
-      const raw = deps.readFile(deps.join(dirPath, entry.name));
-      parsed.push(
-        snapshotToCockpitCandidate(JSON.parse(raw), { hasher: deps.hasher, now: deps.now }),
-      );
+      const writer = snapshotToCockpitCandidate(JSON.parse(raw), {
+        hasher,
+        now: () => new Date(nowMs),
+      });
+      const state = classifyWriterFreshness(writer.snapshotCapturedAtMs, nowMs);
+      if (state === 'unknown') {
+        freshness = state;
+        timestampCause =
+          writer.snapshotCapturedAtMs === undefined
+            ? 'missing or invalid'
+            : (timestampCause ?? 'ahead of local clock');
+      } else if (state === 'stale' && freshness === 'fresh') {
+        freshness = state;
+      }
+      parsed.push(writer);
     } catch {
-      // skip — per-file fail-closed
+      // A torn or rejected body cannot erase the evidence of a recent writer.
     }
   }
 
   if (parsed.length === 0) {
-    return { status: 'snapshot_dir_no_active_writer', activeWriters: 0 };
+    return { status: 'snapshot_dir_no_active_writer', activeWriters: 0, presence };
   }
+  const facts = { presence, activeWriters: presence, freshness, timestampCause };
 
-  if (parsed.length === 1) {
+  if (presence === 1) {
     const candidate = parsed[0] as SourceCandidate;
     const valueless = candidate.session === undefined && candidate.weekly === undefined;
     return {
@@ -217,13 +188,13 @@ export function readSnapshotDirectoryCandidate(
       candidate: valueless
         ? { ...candidate, unavailableReason: 'statusline_snapshot_missing_rate_limits' }
         : candidate,
-      activeWriters: 1,
+      ...facts,
     };
   }
 
   return {
     status: 'snapshot_dir_multi_writer',
     candidate: mergeActiveWriters(parsed),
-    activeWriters: parsed.length,
+    ...facts,
   };
 }

@@ -25,7 +25,7 @@ export interface CockpitRuntimeDeps {
   readonly configuredAgents: readonly AgentId[];
   // Reads the allowlisted native files; the Claude stability gate runs on its
   // result inside the loop's gather.
-  readonly gather: () => readonly SourceCandidate[];
+  readonly gather: () => readonly SourceCandidate[] | Promise<readonly SourceCandidate[]>;
   readonly runProbe: (signal: AbortSignal) => Promise<readonly SourceCandidate[]>;
   readonly probeEnabled: boolean;
   readonly pollIntervalSeconds: number;
@@ -60,7 +60,11 @@ export function createCockpitRuntime(deps: CockpitRuntimeDeps): CockpitRuntime {
       record: ({ ruleId }) => diagnostics.record({ ruleId, status: 'held', severity: 'info' }),
     },
   });
-  const gatherCandidates = async () => stabilityGate.step(deps.gather());
+  let disposed = false;
+  const gatherCandidates = async () => {
+    const gathered = await deps.gather();
+    return disposed ? [] : stabilityGate.step(gathered);
+  };
 
   // A per-loop-lifetime Codex retention gate, applied per tick through the
   // transform below, NOT inside runProbe. After a VALID Codex probe, a later miss
@@ -116,6 +120,9 @@ export function createCockpitRuntime(deps: CockpitRuntimeDeps): CockpitRuntime {
   return {
     loop,
     codexRetention: retentionGate,
-    dispose: () => loop.dispose(),
+    dispose: () => {
+      disposed = true;
+      loop.dispose();
+    },
   };
 }

@@ -8,22 +8,20 @@
 
 import * as assert from 'node:assert/strict';
 import { createClaudeSnapshotStabilityGate } from '../../../src/cockpit/ClaudeSnapshotStabilityGate';
+import { readScannedDirectory } from '../../../src/cockpit/readConfiguredSnapshot';
+import { evaluateActiveWriters } from '../../../src/core/cockpit/readSnapshotDirectory';
+import { resolve, type SourceCandidate } from '../../../src/core/cockpit/SourcePriorityResolver';
 import {
   ACTIVE_WRITER_TTL_MS,
-  MAX_SNAPSHOT_FILES,
-  readSnapshotDirectoryCandidate,
+  MAX_ACTIVE_READS,
   SNAPSHOT_FILE_PATTERN,
-  type SnapshotDirEntry,
-} from '../../../src/core/cockpit/readSnapshotDirectory';
-import { resolve, type SourceCandidate } from '../../../src/core/cockpit/SourcePriorityResolver';
+  scanSnapshotDirectory,
+} from '../../../src/core/cockpit/scanSnapshotDirectory';
 import { IdHasher } from '../../../src/security/IdHasher';
 
 const NOW = new Date('2026-07-04T12:00:00.000Z');
 const NOW_MS = NOW.getTime();
 const hasher = new IdHasher('test-salt-0123456789');
-
-const DIR = '/cfg/snapshots';
-const join = (...parts: string[]) => parts.join('/');
 
 const WS = 'aaaaaaaaaaaaaaaa';
 const S1 = '1111111111111111';
@@ -66,38 +64,43 @@ function fileName(sessionHash: string): string {
   return `${WS}-${sessionHash}.json`;
 }
 
-// A tiny injected filesystem: entries + bodies keyed by name.
-function fsOf(files: Array<{ name: string; mtimeMs: number; body?: string }>) {
-  const bodies = new Map(files.map((f) => [join(DIR, f.name), f.body]));
-  return {
-    listDir: (path: string): readonly SnapshotDirEntry[] => {
-      assert.equal(path, DIR, 'must list ONLY the configured directory');
-      return files.map(({ name, mtimeMs }) => ({ name, mtimeMs }));
+async function read(
+  files: Array<{ name: string; mtimeMs: number; body?: string }>,
+  nowMs = NOW_MS,
+  onRead?: () => void,
+) {
+  let index = 0;
+  const scan = await scanSnapshotDirectory(
+    {
+      monotonicNow: () => 0,
+      openDirectory: async () => ({
+        read: async () => files[index++] ?? null,
+        close: async () => {},
+      }),
+      inspect: async (name) => {
+        const file = files.find((item) => item.name === name);
+        assert.ok(file);
+        return { mtimeMs: file.mtimeMs, dev: 1n, ino: 2n };
+      },
     },
-    readFile: (path: string): string => {
-      const body = bodies.get(path);
-      if (body === undefined) throw new Error('missing');
-      return body;
+    nowMs,
+  );
+  return readScannedDirectory(
+    scan,
+    async ({ name }) => {
+      onRead?.();
+      return files.find((file) => file.name === name)?.body;
     },
-  };
-}
-
-function read(files: Array<{ name: string; mtimeMs: number; body?: string }>, nowMs = NOW_MS) {
-  const fs = fsOf(files);
-  return readSnapshotDirectoryCandidate(DIR, {
-    listDir: fs.listDir,
-    readFile: fs.readFile,
-    join,
     hasher,
-    now: () => new Date(nowMs),
-  });
+    nowMs,
+  );
 }
 
 suite('ReadSnapshotDirectory — active-writer detection', () => {
-  test('Two RECENT per-session snapshots → multi-writer, no interleaving required', () => {
+  test('Two RECENT per-session snapshots → multi-writer, no interleaving required', async () => {
     // Both sessions idle-but-open: each file was refreshed recently; there is
     // no write alternation at all. The state must still be multi-writer.
-    const out = read([
+    const out = await read([
       {
         name: fileName(S1),
         mtimeMs: NOW_MS - 10_000,
@@ -116,8 +119,8 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
     assert.equal(out.candidate?.session?.usedPct, 80);
   });
 
-  test('One recent writer + one EXPIRED writer → Live single-session view', () => {
-    const out = read([
+  test('One recent writer + one EXPIRED writer → Live single-session view', async () => {
+    const out = await read([
       {
         name: fileName(S1),
         mtimeMs: NOW_MS - 5_000,
@@ -146,7 +149,7 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
     assert.equal(out.candidate?.context?.usedPct, 30);
   });
 
-  test('Prune-on-tick: the SAME files read after the TTL passes drop the departed writer', () => {
+  test('Prune-on-tick: the SAME files read after the TTL passes drop the departed writer', async () => {
     const files = [
       {
         name: fileName(S1),
@@ -160,12 +163,12 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
       },
     ];
     // Both active now → multi-writer.
-    assert.equal(read(files).status, 'snapshot_dir_multi_writer');
+    assert.equal((await read(files)).status, 'snapshot_dir_multi_writer');
     // Session 2 closes (its file stops refreshing). Any tick after the TTL —
     // a scheduled poll OR a manual Refresh — prunes it immediately: the
     // evaluation is stateless over mtimes, no second quiet period exists.
     const later = NOW_MS + ACTIVE_WRITER_TTL_MS + 1_000;
-    const refreshed = read(
+    const refreshed = await read(
       [
         { ...files[0], mtimeMs: later - 5_000 } as (typeof files)[number],
         files[1] as (typeof files)[number],
@@ -177,8 +180,8 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
     assert.equal(refreshed.candidate?.unavailableReason, undefined);
   });
 
-  test('Multi-writer merge MUTES the session-specific fields and carries no identity', () => {
-    const out = read([
+  test('Multi-writer merge MUTES the session-specific fields and carries no identity', async () => {
+    const out = await read([
       {
         name: fileName(S1),
         mtimeMs: NOW_MS - 5_000,
@@ -214,8 +217,8 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
     assert.equal(c?.workspaceHash, undefined);
   });
 
-  test('The newest reset window wins the merge (a stale pre-reset cache never masks it)', () => {
-    const out = read([
+  test('The newest reset window wins the merge (a stale pre-reset cache never masks it)', async () => {
+    const out = await read([
       {
         name: fileName(S1),
         mtimeMs: NOW_MS - 5_000,
@@ -240,7 +243,7 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
     assert.equal(out.candidate?.session?.resetsAt, '2026-07-04T17:00:00.000Z');
   });
 
-  test('Only strict hash-pattern names are read; other files are ignored unread', () => {
+  test('Only strict hash-pattern names are read; other files are ignored unread', async () => {
     let reads = 0;
     const files = [
       {
@@ -252,37 +255,34 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
       { name: `${WS}-${S2}.json.tmp`, mtimeMs: NOW_MS - 1_000, body: 'torn' },
       { name: 'UPPER-CASE.JSON', mtimeMs: NOW_MS - 1_000, body: '{}' },
     ];
-    const fs = fsOf(files);
-    const out = readSnapshotDirectoryCandidate(DIR, {
-      listDir: fs.listDir,
-      readFile: (p) => {
-        reads += 1;
-        return fs.readFile(p);
-      },
-      join,
-      hasher,
-      now: () => NOW,
+    const out = await read(files, NOW_MS, () => {
+      reads++;
     });
     assert.equal(out.status, 'snapshot_dir_loaded');
     assert.equal(reads, 1, 'exactly one pattern-matching file may be read');
   });
 
-  test('A torn/unparseable file fails closed for that file only (transient, no flap to error)', () => {
-    const out = read([
+  test('A torn/unparseable file fails closed for that file only (transient, no flap to error)', async () => {
+    const out = await read([
       {
         name: fileName(S1),
         mtimeMs: NOW_MS - 5_000,
-        body: snapshotBody({ sessionHash: S1, usedPct: 44 }),
+        body: snapshotBody({ sessionHash: S1, usedPct: 44, model: 'claude-fable-5' }),
       },
       { name: fileName(S2), mtimeMs: NOW_MS - 5_000, body: '{ torn mid-rename' },
     ]);
-    // The torn file neither counts as a writer nor breaks the healthy one.
-    assert.equal(out.status, 'snapshot_dir_loaded');
-    assert.equal(out.activeWriters, 1);
+    // The torn file contributes no value and does not break the healthy one,
+    // but its fresh mtime proves a second session is writing: the state stays
+    // multi-writer (session-specific fields muted), never a lone Live session.
+    assert.equal(out.status, 'snapshot_dir_multi_writer');
+    assert.equal(out.activeWriters, 2);
+    assert.equal(out.candidate?.unavailableReason, 'snapshot_writer_collision');
+    assert.equal(out.candidate?.session?.usedPct, 44);
+    assert.equal(out.candidate?.model, undefined);
   });
 
-  test('A single active pre-first-response session reads as missing_rate_limits', () => {
-    const out = read([
+  test('A single active pre-first-response session reads as missing_rate_limits', async () => {
+    const out = await read([
       {
         name: fileName(S1),
         mtimeMs: NOW_MS - 5_000,
@@ -294,8 +294,8 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
     assert.equal(out.candidate?.unavailableReason, 'statusline_snapshot_missing_rate_limits');
   });
 
-  test('All files expired → no active writer; unreadable directory → unreadable', () => {
-    const expired = read([
+  test('All files expired → no active writer; unreadable directory → unreadable', async () => {
+    const expired = await read([
       {
         name: fileName(S1),
         mtimeMs: NOW_MS - (ACTIVE_WRITER_TTL_MS + 60_000),
@@ -305,15 +305,16 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
     assert.equal(expired.status, 'snapshot_dir_no_active_writer');
     assert.equal(expired.candidate, undefined);
 
-    const unreadable = readSnapshotDirectoryCandidate(DIR, {
-      listDir: () => {
-        throw new Error('EACCES');
+    const unreadable = await scanSnapshotDirectory(
+      {
+        monotonicNow: () => 0,
+        openDirectory: async () => {
+          throw new Error('EACCES');
+        },
+        inspect: async () => undefined,
       },
-      readFile: () => '',
-      join,
-      hasher,
-      now: () => NOW,
-    });
+      NOW_MS,
+    );
     assert.equal(unreadable.status, 'snapshot_dir_unreadable');
   });
 
@@ -321,7 +322,7 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
   // time, so samples whose writer timestamps were long past rendered fresh and
   // high-confidence once two of them were merged, while either one alone
   // rendered stale. A merge must never be fresher than its oldest input.
-  test('The merged multi-writer value is never fresher than its oldest sample', () => {
+  test('The merged multi-writer value is never fresher than its oldest sample', async () => {
     const aged = (minutes: number) => new Date(NOW_MS - minutes * 60_000).toISOString();
     const withTimestamp = (sessionHash: string, usedPct: number, ts: string) =>
       JSON.stringify({ ...JSON.parse(snapshotBody({ sessionHash, usedPct })), timestamp: ts });
@@ -329,8 +330,8 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
       { name: fileName(S1), mtimeMs: NOW_MS - 5_000, body: withTimestamp(S1, 40, aged(20)) },
       { name: fileName(S2), mtimeMs: NOW_MS - 6_000, body: withTimestamp(S2, 50, aged(12)) },
     ];
-    const single = read(files.slice(0, 1));
-    const merged = read(files);
+    const single = await read(files.slice(0, 1));
+    const merged = await read(files);
     assert.equal(merged.status, 'snapshot_dir_multi_writer');
     assert.equal(merged.candidate?.producedAtMs, NOW_MS - 20 * 60_000);
 
@@ -342,8 +343,8 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
     assert.equal(mergedState.session.usedPct.confidence, 'low');
   });
 
-  test('Fresh writers merge to a fresh value (normal multi-session operation unchanged)', () => {
-    const out = read([
+  test('Fresh writers merge to a fresh value (normal multi-session operation unchanged)', async () => {
+    const out = await read([
       {
         name: fileName(S1),
         mtimeMs: NOW_MS - 5_000,
@@ -375,7 +376,7 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
     return JSON.stringify(body);
   }
 
-  function assertUnknownMerge(out: ReturnType<typeof read>): void {
+  function assertUnknownMerge(out: Awaited<ReturnType<typeof read>>): void {
     assert.equal(out.status, 'snapshot_dir_multi_writer');
     const merged = out.candidate as SourceCandidate;
     assert.equal('producedAtMs' in merged, false);
@@ -387,10 +388,10 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
     assert.equal(field.freshnessMs, undefined);
   }
 
-  test('A merge with any input of unknown freshness is unknown and degraded', () => {
+  test('A merge with any input of unknown freshness is unknown and degraded', async () => {
     const tenMinutesAhead = new Date(NOW_MS + 10 * 60_000).toISOString();
     for (const s2Timestamp of [undefined, tenMinutesAhead]) {
-      const out = read([
+      const out = await read([
         {
           name: fileName(S1),
           mtimeMs: NOW_MS - 5_000,
@@ -407,8 +408,8 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
     }
   });
 
-  test('Inputs at most 5 s ahead keep their own timestamps in the merge', () => {
-    const out = read([
+  test('Inputs at most 5 s ahead keep their own timestamps in the merge', async () => {
+    const out = await read([
       {
         name: fileName(S1),
         mtimeMs: NOW_MS - 5_000,
@@ -433,8 +434,8 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
     assert.equal(field.value, 50);
   });
 
-  test('A valueless active writer without a timestamp also makes the merge unknown', () => {
-    const out = read([
+  test('A valueless active writer without a timestamp also makes the merge unknown', async () => {
+    const out = await read([
       {
         name: fileName(S1),
         mtimeMs: NOW_MS - 5_000,
@@ -451,8 +452,8 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
     assert.equal(out.candidate?.session?.usedPct, 40);
   });
 
-  test('A merge made unknown by one writer leaves stats-cache freshness untouched', () => {
-    const out = read([
+  test('A merge made unknown by one writer leaves stats-cache freshness untouched', async () => {
+    const out = await read([
       {
         name: fileName(S1),
         mtimeMs: NOW_MS - 5_000,
@@ -486,9 +487,9 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
     assert.deepEqual(statsCache, statsCacheBefore);
   });
 
-  test('Exposes the documented TTL, cap, and strict filename pattern', () => {
+  test('Exposes the documented TTL, cap, and strict filename pattern', async () => {
     assert.equal(ACTIVE_WRITER_TTL_MS, 90_000);
-    assert.ok(MAX_SNAPSHOT_FILES <= 64, 'listing must stay bounded');
+    assert.equal(MAX_ACTIVE_READS, 32);
     assert.ok(SNAPSHOT_FILE_PATTERN.test('aaaaaaaaaaaaaaaa-1111111111111111.json'));
     assert.ok(!SNAPSHOT_FILE_PATTERN.test('anything-else.json'));
     assert.ok(!SNAPSHOT_FILE_PATTERN.test('aaaaaaaaaaaaaaaa-1111111111111111.json.tmp'));
@@ -500,11 +501,11 @@ suite('ReadSnapshotDirectory — active-writer detection', () => {
 // its collision state across quiet ticks (no interleaving anywhere), and the
 // transition back to a single writer is one-stage Live.
 suite('ReadSnapshotDirectory — idle multi-session persistence through the gate', () => {
-  test('Idle-but-open sessions stay in the multi-writer state across many ticks', () => {
+  test('Idle-but-open sessions stay in the multi-writer state across many ticks', async () => {
     let t = NOW_MS;
     const gate = createClaudeSnapshotStabilityGate({ now: () => new Date(t) });
     for (let i = 0; i < 10; i += 1) {
-      const tick = read(
+      const tick = await read(
         [
           {
             name: fileName(S1),
@@ -532,12 +533,12 @@ suite('ReadSnapshotDirectory — idle multi-session persistence through the gate
     }
   });
 
-  test('After the second session closes, the first post-TTL tick is fully Live (one stage)', () => {
+  test('After the second session closes, the first post-TTL tick is fully Live (one stage)', async () => {
     let t = NOW_MS;
     const gate = createClaudeSnapshotStabilityGate({ now: () => new Date(t) });
     const closedAt = t;
     // Two active writers → collision.
-    const multi = read(
+    const multi = await read(
       [
         {
           name: fileName(S1),
@@ -558,7 +559,7 @@ suite('ReadSnapshotDirectory — idle multi-session persistence through the gate
     // emits the surviving session's own view — Live immediately (the collision
     // reason is latch-exempt in the gate).
     t = closedAt + ACTIVE_WRITER_TTL_MS + 10_000;
-    const single = read(
+    const single = await read(
       [
         {
           name: fileName(S1),
@@ -579,5 +580,59 @@ suite('ReadSnapshotDirectory — idle multi-session persistence through the gate
     assert.equal(claude?.unavailableReason, undefined, 'one-stage recovery to Live');
     assert.equal(claude?.session?.usedPct, 81);
     assert.equal(claude?.model, 'claude-fable-5', 'session-specific fields return');
+  });
+  // Regression: a file whose mtime is inside the TTL proves its session is
+  // writing, even on a tick where its body cannot be used (a non-atomic writer
+  // caught mid-write, a transient lock or permission error, a file removed
+  // between listing and reading, a rejected payload). Dropping it from the
+  // writer count flipped two live sessions to a single "Live" session for that
+  // tick, un-muting the OTHER session's model/cost/context, then flipped back.
+  for (const [kind, s2Body] of [
+    ['unreadable (EACCES / vanished)', undefined],
+    ['torn mid-write', '{ "source": "claude_statusline", "mod'],
+    ['rejected payload', JSON.stringify({ model: { id: 'x' }, cwd: '/raw/path' })],
+  ] as const) {
+    test(`An active session whose file is ${kind} for one tick keeps the multi-writer state`, async () => {
+      let t = NOW_MS;
+      const gate = createClaudeSnapshotStabilityGate({ now: () => new Date(t) });
+      const s1 = (at: number) => ({
+        name: fileName(S1),
+        mtimeMs: at - 4_000,
+        body: snapshotBody({ sessionHash: S1, usedPct: 70, model: 'model-s1', costUsd: 3 }),
+      });
+      const s2Good = (at: number) => ({
+        name: fileName(S2),
+        mtimeMs: at - 2_000,
+        body: snapshotBody({ sessionHash: S2, usedPct: 80, model: 'model-s2', costUsd: 7 }),
+      });
+      const ticks = [
+        [s1(t), s2Good(t)],
+        [s1(t + 10_000), { ...s2Good(t + 10_000), body: s2Body }],
+        [s1(t + 20_000), s2Good(t + 20_000)],
+      ];
+      for (const [i, files] of ticks.entries()) {
+        const tick = await read(
+          files as Array<{ name: string; mtimeMs: number; body?: string }>,
+          t,
+        );
+        assert.equal(tick.status, 'snapshot_dir_multi_writer', `tick ${i} status`);
+        assert.equal(tick.activeWriters, 2, `tick ${i} counts both live sessions`);
+        const out = gate.step(tick.candidate ? [tick.candidate] : []);
+        const claude = out.find((c) => c.scope.agent === 'claude-code');
+        assert.equal(claude?.unavailableReason, 'snapshot_writer_collision', `tick ${i} label`);
+        assert.equal(claude?.model, undefined, `tick ${i}: no session's model is shown`);
+        assert.equal(claude?.cost, undefined, `tick ${i}: no session's cost is shown`);
+        assert.equal(claude?.session?.usedPct, 80, `tick ${i}: conservative value holds`);
+        t += 10_000;
+      }
+    });
+  }
+
+  test('A lone active file that fails to parse still offers no value (no invented writer)', async () => {
+    const out = evaluateActiveWriters(['{ torn'], hasher, NOW_MS);
+    assert.equal(out.status, 'snapshot_dir_no_active_writer');
+    assert.equal(out.candidate, undefined);
+    assert.equal(out.activeWriters, 0);
+    assert.equal(out.presence, 1);
   });
 });
