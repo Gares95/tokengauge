@@ -6,17 +6,20 @@
 // writes OUR writer and OUR snapshot-path setting, then SHOWS the line to paste.
 
 import * as assert from 'node:assert/strict';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   runSetupClaudeStatusline,
   type SettingsScope,
   type SetupClaudeStatuslineDeps,
   statusLineCommandJson,
 } from '../../../src/commands/setupClaudeStatusline';
+import { findRepoRoot } from '../../_helpers/repoRoot';
 
 interface Recorded {
   readonly dirs: string[];
   readonly writes: Array<{ file: string; contents: string }>;
-  readonly settings: Array<{ value: string; scope: SettingsScope }>;
+  readonly settings: Array<{ setting: string; value: string; scope: SettingsScope }>;
   readonly reports: string[];
   readonly infos: string[];
   readonly errors: string[];
@@ -50,9 +53,10 @@ function harness(overrides: Partial<SetupClaudeStatuslineDeps> = {}) {
       rec.syntaxChecked.push(file);
       return true;
     },
-    writeSnapshotPathSetting: async (value, scope) => {
-      rec.settings.push({ value, scope });
+    writeSnapshotPathSetting: async (setting, value, scope) => {
+      rec.settings.push({ setting, value, scope });
     },
+    inspectSnapshotPathSettings: () => ({ shared: undefined, perMachine: undefined }),
     targetScope: () => 'user',
     remoteName: () => undefined,
     renderReport: async (md) => {
@@ -160,11 +164,11 @@ suite('Set Up Claude statusLine: what it does for the user', () => {
     );
   });
 
-  test('a local window writes User scope and says nothing about remotes', async () => {
+  test('a local window writes User scope and shows no remote-window note', async () => {
     const { deps, rec } = harness();
     await runSetupClaudeStatusline(deps);
     assert.equal(rec.settings[0]?.scope, 'user');
-    assert.ok(!/wsl|remote/i.test(rec.reports.join('\n')));
+    assert.ok(!/This is a .* window/.test(rec.reports.join('\n')));
   });
 
   // REGRESSION: the first version chose Workspace scope in a remote window, which
@@ -179,8 +183,16 @@ suite('Set Up Claude statusLine: what it does for the user', () => {
     const report = rec.reports.join('\n');
     assert.match(report, /wsl/i, 'names the remote so the choice is explicable');
     assert.match(report, /User/, 'states which scope was written');
-    assert.match(report, /Remote or Workspace settings/, 'tells the user what to check');
-    assert.match(report, /does not write your project settings/i, 'states the boundary');
+    assert.match(
+      report,
+      /keeps this per-machine setting in this remote's settings/,
+      'says where VS Code keeps the value',
+    );
+    assert.deepEqual(
+      rec.settings.map((s) => [s.setting, s.scope]),
+      [['claude.statuslineSnapshotPathPerMachine', 'user']],
+      'the one write is the per-machine key at User scope, never a project setting',
+    );
   });
 });
 
@@ -190,7 +202,26 @@ suite('Set Up Claude statusLine: honest failure', () => {
     const result = await runSetupClaudeStatusline(deps);
     assert.equal(result.syntaxOk, false);
     assert.equal(result.wroteWriter, true, 'the writer is still on disk');
-    assert.match(rec.reports.join('\n'), /Could not verify/i);
+    const report = rec.reports.join('\n');
+    assert.match(
+      report,
+      /Could not check the writer's syntax with VS Code's built-in Node runtime\. The writer was still written/,
+    );
+    assert.ok(!report.includes('on this PATH'), 'no PATH claim');
+  });
+
+  // The check runs VS Code's bundled runtime, so it proves nothing about the
+  // `node` Claude Code's shell will find; the report must not claim it does.
+  test('a passed syntax check is described as a syntax check only', async () => {
+    const { deps, rec } = harness();
+    await runSetupClaudeStatusline(deps);
+    const report = rec.reports.join('\n');
+    assert.match(
+      report,
+      /- Checked the writer's syntax with VS Code's built-in Node runtime\. Claude Code runs the writer with the `node` its own shell finds, so make sure `node --version` works where you run Claude Code\./,
+    );
+    assert.ok(!report.includes('Verified it parses with `node --check`'));
+    assert.ok(!report.includes('on this PATH'));
   });
 
   test('an unwritable home directory fails without claiming the writer exists', async () => {
@@ -232,10 +263,142 @@ suite('Set Up Claude statusLine: honest failure', () => {
     assert.equal(rec.reports.length, 1, 'the user still gets the paste instructions');
     const report = rec.reports.join('\n');
     assert.ok(
-      !report.includes('Set `tokenGauge.claude.statuslineSnapshotPath`'),
+      !report.includes('Set `tokenGauge.claude.statuslineSnapshotPathPerMachine`'),
       'must not falsely claim the setting was saved',
     );
-    assert.match(report, /Could not save `tokenGauge\.claude\.statuslineSnapshotPath`/);
+    assert.match(report, /Could not save `tokenGauge\.claude\.statuslineSnapshotPathPerMachine`/);
     assert.match(report, /Set it manually/);
+  });
+});
+
+suite('Set Up Claude statusLine: one path per machine', () => {
+  const SNAPSHOT = '/home/dev/.tokengauge/claude/statusline-snapshot.json';
+
+  test('every settings write is the per-machine key; the shared key is never written', async () => {
+    for (const remote of [undefined, 'wsl', 'ssh-remote', 'dev-container']) {
+      const { deps, rec } = harness({ remoteName: () => remote });
+      await runSetupClaudeStatusline(deps);
+      assert.deepEqual(
+        rec.settings,
+        [{ setting: 'claude.statuslineSnapshotPathPerMachine', value: SNAPSHOT, scope: 'user' }],
+        `remote=${String(remote)}`,
+      );
+    }
+  });
+
+  test('no source file writes the shared snapshot path setting', () => {
+    const root = join(findRepoRoot(), 'src');
+    const files: string[] = [];
+    const walk = (dir: string): void => {
+      for (const name of readdirSync(dir)) {
+        const full = join(dir, name);
+        if (statSync(full).isDirectory()) walk(full);
+        else if (/\.tsx?$/.test(name)) files.push(full);
+      }
+    };
+    walk(root);
+    assert.ok(files.length > 0);
+    for (const file of files) {
+      const text = readFileSync(file, 'utf8');
+      assert.ok(
+        !/\.update\(\s*['"](?:tokenGauge\.)?claude\.statuslineSnapshotPath['"]/.test(text),
+        `writes the shared key: ${file}`,
+      );
+    }
+  });
+
+  test('a remote window names where VS Code keeps the per-machine value', async () => {
+    const { deps, rec } = harness({ remoteName: () => 'wsl' });
+    await runSetupClaudeStatusline(deps);
+    assert.match(
+      rec.reports.join('\n'),
+      /> \*\*This is a wsl window\.\*\* VS Code keeps this per-machine setting in this remote's settings, so local windows and other remotes keep their own values\./,
+    );
+  });
+
+  test('replacing a different per-machine value says so without printing it', async () => {
+    const { deps, rec } = harness({
+      inspectSnapshotPathSettings: () => ({
+        shared: undefined,
+        perMachine: { globalValue: '/old/private-previous.json' },
+      }),
+    });
+    await runSetupClaudeStatusline(deps);
+    const report = rec.reports.join('\n');
+    assert.match(report, /Replaced this machine's previous per-machine value\./);
+    assert.ok(!report.includes('private-previous'), 'no previous value in the report');
+  });
+
+  test('the same per-machine value again is not reported as a replacement', async () => {
+    const { deps, rec } = harness({
+      inspectSnapshotPathSettings: () => ({
+        shared: undefined,
+        perMachine: { globalValue: SNAPSHOT },
+      }),
+    });
+    await runSetupClaudeStatusline(deps);
+    assert.ok(!/Replaced this machine/.test(rec.reports.join('\n')));
+  });
+
+  test('a Workspace or Folder value that keeps winning is reported, never modified', async () => {
+    for (const shared of [
+      { workspaceValue: '/ws/private-workspace.json' },
+      { workspaceFolderValue: '/ws/private-folder.json' },
+      { workspaceValue: '' },
+    ]) {
+      const { deps, rec } = harness({
+        inspectSnapshotPathSettings: () => ({ shared, perMachine: undefined }),
+      });
+      await runSetupClaudeStatusline(deps);
+      const report = rec.reports.join('\n');
+      assert.match(
+        report,
+        /A Workspace or Folder setting for the snapshot path takes precedence in this window/,
+        JSON.stringify(shared),
+      );
+      assert.ok(!report.includes('private-'), 'no Workspace value in the report');
+      assert.equal(rec.settings.length, 1, 'only the per-machine write');
+    }
+  });
+
+  test('a per-machine Workspace value also keeps winning over the new User value', async () => {
+    const { deps, rec } = harness({
+      inspectSnapshotPathSettings: () => ({
+        shared: undefined,
+        perMachine: { workspaceValue: '/ws/private-machine.json' },
+      }),
+    });
+    await runSetupClaudeStatusline(deps);
+    const report = rec.reports.join('\n');
+    assert.match(report, /takes precedence in this window/);
+    assert.ok(!report.includes('private-machine'));
+  });
+
+  test('an existing shared User value is reported unchanged, never printed', async () => {
+    const { deps, rec } = harness({
+      inspectSnapshotPathSettings: () => ({
+        shared: { globalValue: '/home/private-wsl/statusline-snapshot.json' },
+        perMachine: undefined,
+      }),
+    });
+    await runSetupClaudeStatusline(deps);
+    const report = rec.reports.join('\n');
+    assert.match(
+      report,
+      /Your existing `tokenGauge\.claude\.statuslineSnapshotPath` value was left unchanged\. In this window the per-machine value now takes precedence over it at the User or Remote level; a Workspace or Folder value of either setting still takes precedence over both\./,
+    );
+    assert.match(
+      report,
+      /To go back to the shared value, clear `tokenGauge\.claude\.statuslineSnapshotPathPerMachine` in this machine's settings\. TokenGauge never removes or migrates either value\./,
+    );
+    assert.ok(!report.includes('private-wsl'), 'no previous value in the report');
+    assert.ok(!/takes precedence in this window/.test(report), 'a User value does not win');
+  });
+
+  test('no notes when neither setting had a value', async () => {
+    const { deps, rec } = harness();
+    await runSetupClaudeStatusline(deps);
+    const report = rec.reports.join('\n');
+    assert.ok(!/Replaced this machine|takes precedence in this window|left unchanged/.test(report));
   });
 });

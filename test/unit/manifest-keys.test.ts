@@ -86,16 +86,41 @@ suite('Manifest <-> TOKENGAUGE_KEYS parity (CONF-01)', () => {
     );
     assert.match(
       snapPathCopy,
-      /local[^.]*settings may not affect/i,
-      'statuslineSnapshotPath copy must warn that local settings may not affect remote windows',
+      /applies your local User value/i,
+      'statuslineSnapshotPath copy must say remote windows inherit the local User value',
     );
-    // The disambiguation itself: a bare "User settings" warning is what caused
-    // the confusion, so the copy must qualify WHICH machine's settings it means.
+    // The disambiguation itself: the shared value follows the user into remote
+    // windows, so the copy must name the per-machine key that setup writes.
     assert.match(
       snapPathCopy,
-      /local desktop|that remote's own/i,
-      "statuslineSnapshotPath copy must say which machine's settings it means",
+      /statuslineSnapshotPathPerMachine/,
+      'statuslineSnapshotPath copy must name the per-machine setting setup writes',
     );
+  });
+
+  // Setup writes only this key. machine-overridable keeps one value per
+  // machine (remote windows do not inherit the local User value) while a
+  // Workspace or Folder value can still override it, like the shared key.
+  test('Per-machine snapshot path is machine-overridable; the shared key is unchanged', () => {
+    const properties = readManifestProperties() as Record<
+      string,
+      { type?: string; default?: unknown; scope?: string; markdownDescription?: string }
+    >;
+    const perMachine = properties['tokenGauge.claude.statuslineSnapshotPathPerMachine'];
+    assert.ok(perMachine, 'manifest missing tokenGauge.claude.statuslineSnapshotPathPerMachine');
+    assert.equal(perMachine.type, 'string');
+    assert.equal(perMachine.default, '');
+    assert.equal(perMachine.scope, 'machine-overridable');
+    const copy = perMachine.markdownDescription ?? '';
+    assert.match(copy, /^Cockpit \(native\):/, 'reads in the native cockpit band');
+    assert.match(copy, /takes precedence over #tokenGauge\.claude\.statuslineSnapshotPath#/);
+    assert.match(copy, /Workspace or Folder value of either setting still takes precedence/);
+    assert.match(copy, /no `\.claude` scanning, no log parsing/);
+
+    const shared = properties['tokenGauge.claude.statuslineSnapshotPath'];
+    assert.ok(shared, 'manifest missing tokenGauge.claude.statuslineSnapshotPath');
+    assert.equal(shared.scope, 'window', 'the shared key keeps its scope');
+    assert.equal(shared.default, '', 'the shared key keeps its default');
   });
 
   test('Provider card visibility settings are display-only and default visible', () => {
@@ -134,6 +159,40 @@ suite('Manifest <-> TOKENGAUGE_KEYS parity (CONF-01)', () => {
     );
   });
 
+  // The provenance footer is informational and visible by default; turning it
+  // off must not read as hiding warnings or removing the privacy/accuracy
+  // record, which stays in the status bar hover, diagnostics, and the docs.
+  test('Provenance footer setting is a display-only boolean, visible by default', () => {
+    const properties = readManifestProperties() as Record<
+      string,
+      {
+        type?: string;
+        default?: unknown;
+        scope?: string;
+        title?: string;
+        markdownDescription?: string;
+        description?: string;
+      }
+    >;
+    const footer = properties['tokenGauge.display.showProvenanceFooter'];
+    assert.ok(footer, 'manifest missing tokenGauge.display.showProvenanceFooter');
+    assert.equal(footer.type, 'boolean', 'showProvenanceFooter must be boolean');
+    assert.equal(footer.default, true, 'the footer must stay visible by default');
+    assert.equal(footer.scope, 'window', 'matches the other display settings');
+    assert.equal(footer.title, 'Show Provenance Footer');
+    const copy = `${footer.markdownDescription ?? ''}${footer.description ?? ''}`;
+    assert.match(copy, /^Display:/, 'the copy reads in the Display band');
+    assert.match(copy, /Default: `true`/, 'the copy states the visible default');
+    assert.match(copy, /warnings/i, 'the copy says warnings still show');
+    assert.match(copy, /badges/i, 'the copy says badges still show');
+    assert.match(copy, /status bar hover/, 'the copy names where provenance remains');
+    assert.match(copy, /Cockpit Diagnostics\*\* is unchanged/, 'diagnostics are not affected');
+    assert.match(copy, /Privacy & Data Report/, 'the copy names where privacy details remain');
+    // The Configure Cockpit provider filters search for "Claude" / "Codex"; a
+    // card-wide display preference should not surface under one provider.
+    assert.ok(!/Claude|Codex/.test(copy), 'the copy stays provider-neutral');
+  });
+
   test('Settings are grouped into provider and display configuration sections', () => {
     const blocks = manifestConfigurationBlocks(readManifest());
     const byTitle = new Map(blocks.map((block) => [block.title, block]));
@@ -142,6 +201,7 @@ suite('Manifest <-> TOKENGAUGE_KEYS parity (CONF-01)', () => {
     assert.ok(claude, 'Claude settings section missing');
     assert.deepEqual(Object.keys(claude.properties ?? {}), [
       'tokenGauge.claude.statuslineSnapshotPath',
+      'tokenGauge.claude.statuslineSnapshotPathPerMachine',
       'tokenGauge.display.cards.claude.visible',
     ]);
     assert.equal(
@@ -160,7 +220,12 @@ suite('Manifest <-> TOKENGAUGE_KEYS parity (CONF-01)', () => {
       'Card Visible',
     );
 
-    assert.ok(byTitle.get('TokenGauge › Display'), 'Display settings section missing');
+    const display = byTitle.get('TokenGauge › Display');
+    assert.ok(display, 'Display settings section missing');
+    assert.deepEqual(Object.keys(display.properties ?? {}), [
+      'tokenGauge.display.showTechnicalDetails',
+      'tokenGauge.display.showProvenanceFooter',
+    ]);
     assert.ok(byTitle.get('TokenGauge › Advanced / Polling'), 'Polling settings section missing');
   });
 });

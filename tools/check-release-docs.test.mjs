@@ -40,6 +40,10 @@ function cleanDocs() {
       'The timestamp records when the writer sanitized and wrote the snapshot. ' +
       'It does not prove that the provider limits changed. ' +
       'Do not enable Claude Code `statusLine.refreshInterval` only to make TokenGauge appear fresher unless the snapshot schema can distinguish source capture time from writer time.\n\n' +
+      '## Updating the writer\n' +
+      'Updating TokenGauge does not update a writer that is already on your machine. ' +
+      'Run **TokenGauge: Set Up Claude statusLine** again. Re-running it ' +
+      'points `tokenGauge.claude.statuslineSnapshotPathPerMachine` back at the single snapshot file.\n\n' +
       '## WSL, Linux, macOS, or Git Bash\n' +
       'Use this block in Bash-like shells only. It is not PowerShell syntax. ' +
       "mkdir -p ~/.tokengauge/claude\ncat > ~/.tokengauge/claude/claude-statusline-writer.mjs <<'TOKENGAUGE_STATUSLINE'\n" +
@@ -72,8 +76,8 @@ function cleanDocs() {
       // the PowerShell section saves the ONE writer body from the Bash block
       // above; a second body here now fails duplicate-powershell-writer-body.
       'If you intentionally keep a custom shell writer instead. ' +
-      'Create claude-statusline-writer.mjs and validate it with node --check. ' +
-      'Write the User-scope `tokenGauge.claude.statuslineSnapshotPath`; Workspace or Remote overrides can still win. ' +
+      "Create claude-statusline-writer.mjs and check its syntax with VS Code's built-in Node runtime. " +
+      "Set `tokenGauge.claude.statuslineSnapshotPathPerMachine` in this machine's settings; the order is Folder, then Workspace, then User or Remote. " +
       'Print the absolute writer path with realpath ~/.tokengauge/claude/claude-statusline-writer.mjs. ' +
       'No `jq`, `sha256sum`, `chmod`, or `sed` step is needed. ' +
       'Do not run bare `/statusline` for TokenGauge setup. ' +
@@ -86,8 +90,8 @@ function cleanDocs() {
       'The writer timestamp records when the sanitized snapshot was written, not proof that the provider limits changed. ' +
       'Do not enable Claude Code `statusLine.refreshInterval` just to make TokenGauge look fresher unless the snapshot schema can distinguish source capture time from writer time. ' +
       'Use the absolute writer path printed by `realpath` or `Resolve-Path`. Merge it into the existing JSON object; do not delete unrelated settings. ' +
-      'node C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs. ' +
-      '--file C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json. ' +
+      'node \\"C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs\\". ' +
+      '--file \\"C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json\\". ' +
       'C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json. ' +
       'The Configure snapshot path button opens this exact setting. ' +
       'Run TokenGauge: Run Source Doctor for a readonly provider-neutral setup health report. It does not read logs, write settings, synthesize usage, or run a Codex probe by itself. TokenGauge: Cockpit Diagnostics is a bounded, redacted cockpit health report. ' +
@@ -96,6 +100,7 @@ function cleanDocs() {
       'Same-host setup is preferred. Cross-host paths can work but are not the recommended setup. ' +
       'Opt in to tokenGauge.providers.codex.nativeStatusProbe only when wanted and keep the Codex card visible for probes. ' +
       'Use tokenGauge.display.cards.claude.visible and tokenGauge.display.cards.codex.visible for card visibility. ' +
+      'Use tokenGauge.display.showProvenanceFooter to hide the card footer. ' +
       'When both are hidden, the cockpit shows No cards visible. ' +
       'The status bar may show `· Codex 42% weekly`. Codex shows `off` only when the probe is disabled. ' +
       'In snapshot directory mode there is no file watcher; directory mode is poll-only. ' +
@@ -255,6 +260,21 @@ runFixture(
       !result.output.includes('per-session snapshot directory'),
       'gate output must not echo docs',
     );
+  },
+);
+
+// The provenance-footer display setting must stay documented in the README.
+runFixture(
+  'missing-provenance-footer-setting',
+  (docs) => {
+    docs['README.md'] = docs['README.md'].replace(
+      'Use tokenGauge.display.showProvenanceFooter to hide the card footer. ',
+      '',
+    );
+  },
+  (result) => {
+    assert(result.status !== 0, 'README without the footer setting should fail');
+    assert(result.output.includes('missing-setup-guidance'), 'expected setup guidance rule');
   },
 );
 
@@ -773,6 +793,43 @@ runFixture(
     assert(
       result.output.includes('missing-statusline-freshness-guidance'),
       'expected missing-statusline-freshness-guidance rule',
+    );
+  },
+);
+
+// The writer runs from a copy on the user's machine; the writer doc must keep
+// explaining that an extension update does not refresh it.
+runFixture(
+  'missing-writer-update-guidance',
+  (docs) => {
+    docs['docs/claude-statusline-writer.md'] = docs['docs/claude-statusline-writer.md'].replace(
+      'Updating TokenGauge does not update a writer that is already on your machine. ',
+      '',
+    );
+  },
+  (result) => {
+    assert(result.status !== 0, 'writer doc without update guidance should fail');
+    assert(
+      result.output.includes('missing-writer-update-guidance'),
+      'expected missing-writer-update-guidance rule',
+    );
+    assert(!result.output.includes('already on your machine'), 'gate output must not echo docs');
+  },
+);
+
+runFixture(
+  'missing-writer-update-dir-caveat',
+  (docs) => {
+    docs['docs/claude-statusline-writer.md'] = docs['docs/claude-statusline-writer.md'].replace(
+      'points `tokenGauge.claude.statuslineSnapshotPathPerMachine` back at the single snapshot file',
+      'updates the setting',
+    );
+  },
+  (result) => {
+    assert(result.status !== 0, 'writer doc without the directory-mode caveat should fail');
+    assert(
+      result.output.includes('missing-writer-update-guidance'),
+      'expected missing-writer-update-guidance rule',
     );
   },
 );

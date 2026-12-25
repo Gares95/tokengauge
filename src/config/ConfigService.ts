@@ -9,6 +9,7 @@
  * violation.
  */
 import * as vscode from 'vscode';
+import { resolveClaudeSnapshotPathSetting } from './claudeSnapshotPathSetting';
 import { type EffectiveConfig, TOKENGAUGE_KEYS, TOKENGAUGE_NAMESPACE } from './keys';
 
 export class ConfigService implements vscode.Disposable {
@@ -55,6 +56,19 @@ export class ConfigService implements vscode.Disposable {
     for (const key of TOKENGAUGE_KEYS) {
       const relativeKey = key.slice(`${TOKENGAUGE_NAMESPACE}.`.length);
       values[key] = configuration.get<unknown>(relativeKey);
+    }
+
+    // This entry is the EFFECTIVE Claude snapshot path, so every consumer
+    // (cockpit runtime, interim cards, Doctor, diagnostics) follows the
+    // per-machine precedence unchanged. The raw per-machine value stays under
+    // its own key. When the per-machine key does not win, the shared get()
+    // value above is already the resolution, so it is kept as is.
+    const claudePath = resolveClaudeSnapshotPathSetting(
+      configuration.inspect<unknown>('claude.statuslineSnapshotPath'),
+      configuration.inspect<unknown>('claude.statuslineSnapshotPathPerMachine'),
+    );
+    if (claudePath.key === 'perMachine') {
+      values['tokenGauge.claude.statuslineSnapshotPath'] = claudePath.value;
     }
 
     return values as unknown as EffectiveConfig;

@@ -37,13 +37,13 @@ confirm where TokenGauge is actually running. When it runs on the remote side:
   snapshot, can work but are not the recommended setup.
 - WSL uses the Linux extension-host home and `PATH`, not the Windows host home
   and `PATH`.
-- TokenGauge settings must be configured in the scope where the extension is
-  running. In WSL, Remote-SSH, and Dev Container windows, use Remote settings or
-  Workspace settings visible to that remote extension host. Local Windows/macOS
-  desktop User settings can be different or wrong and may not affect the remote
-  TokenGauge instance, because a remote window reads that remote's own settings
-  files. Local desktop User settings are still the right place for local,
-  non-remote windows; this scope split is normal VS Code behavior.
+- TokenGauge settings follow normal VS Code scopes. Local desktop User settings
+  also apply in WSL, Remote-SSH and Dev Container windows unless Remote settings
+  or Workspace settings override them, so set a different value for a remote
+  window in its Remote or Workspace settings.
+  **TokenGauge: Set Up Claude statusLine** stores the Claude snapshot path per
+  machine (`tokenGauge.claude.statuslineSnapshotPathPerMachine`), so local and
+  remote windows keep their own paths.
 - Use **Preferences: Open Remote Settings (JSON)**, or the **Remote [WSL: ...]**
   tab in Settings when it is visible, to edit remote settings. Keep local User
   settings guidance for local, non-remote windows.

@@ -23,8 +23,8 @@ or transcripts.
 - **Honest by construction.** Every number is tracked with an accuracy label.
   Current v1 emits `proxy_reported` (native-reported) or `unknown`; see
   [ACCURACY.md](ACCURACY.md) for the full declared taxonomy. Cards surface the
-  label as plain-language provenance, and Cockpit Diagnostics exposes the raw
-  labels. Missing cost reads `cost unknown`, never a believable `$0.00`.
+  label as plain-language provenance by default, and Cockpit Diagnostics exposes
+  the raw labels. Missing cost reads `cost unknown`, never a believable `$0.00`.
 - **Native-first.** The cockpit reads current limit state from native agent
   surfaces. It does **not** need your conversation logs to work, and reads none
   by default.
@@ -115,7 +115,8 @@ and is native-first: it does not scan your conversation logs by default.
   your transcripts.
 - **Tracks every metric** with its source, freshness, privacy posture, and accuracy label
   (see [ACCURACY.md](ACCURACY.md)). Cards surface this as plain-language provenance
-  ("Reported by Claude Code; not an official billing total"); the raw labels live in
+  ("Reported by Claude Code; not an official billing total") by default, and the
+  status bar hover keeps it even if you hide the card footer; the raw labels live in
   **TokenGauge: Cockpit Diagnostics**.
   Missing cost reads `cost unknown`, never a believable `$0.00`.
 - **Keeps all data local.** There is **no developer-controlled telemetry** and no default
@@ -282,9 +283,9 @@ read only when the Claude card is visible, as described under [Sources](#sources
    **TokenGauge: Run Source Doctor** for a readonly local setup-health report
    with sanitized next actions.
 4. For Claude Code, run **TokenGauge: Set Up Claude statusLine**. It writes the
-   statusLine writer for you, checks it, points
-   `tokenGauge.claude.statuslineSnapshotPath` at the snapshot, and shows you the
-   one line to add to your own Claude settings. See
+   statusLine writer for you, checks its syntax, points this machine's
+   `tokenGauge.claude.statuslineSnapshotPathPerMachine` at the snapshot, and
+   shows you the one line to add to your own Claude settings. See
    **[Claude Code setup](#claude-code-setup)** for that step and for the manual
    route, including a per-session snapshot directory (recommended when you run
    several Claude sessions) instead of a single snapshot file.
@@ -385,13 +386,14 @@ Open the Command Palette with `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS) and run
 - Writes the writer script to `~/.tokengauge/claude/claude-statusline-writer.mjs`,
   byte-for-byte the same writer documented below, so there is no shell quoting or
   here-doc to get wrong.
-- Validates it with `node --check` and tells you if that fails.
-- Writes the User-scope `tokenGauge.claude.statuslineSnapshotPath` for the
-  extension host where the command runs. Note that "User settings" names a
-  different file depending on where the extension host runs: in a WSL, Remote-SSH,
-  or Dev Container window it is that remote's own User settings, not the local
-  desktop ones. Workspace or Remote overrides can still win, so if the card stays
-  empty, check the Settings tabs and Cockpit Diagnostics.
+- Checks the writer's syntax with VS Code's built-in Node runtime and tells you
+  if that fails. Claude Code runs the writer with the `node` its own shell finds,
+  so make sure `node --version` works where you run Claude Code.
+- Sets `tokenGauge.claude.statuslineSnapshotPathPerMachine` in this machine's
+  settings: your User settings in a local window, or that remote's settings in a
+  WSL, Remote-SSH or Dev Container window. It never changes
+  `tokenGauge.claude.statuslineSnapshotPath`. If the card stays empty, check the
+  Settings tabs and Cockpit Diagnostics.
 - Opens a short report containing the exact `statusLine` line to add.
 
 It then leaves you one step, on purpose:
@@ -406,6 +408,20 @@ It then leaves you one step, on purpose:
 it. Keep a copy of `~/.claude/settings.json` first, and see
 [What your Claude status line will show](#what-your-claude-status-line-will-show)
 for a wrapper that runs the writer and then prints your own line as well.
+
+**Using both Windows and WSL?** Each environment has its own Claude Code, writer
+and snapshot. Run the setup command once in a local window and once in a WSL
+window: each stores its path for its own machine, so neither overwrites the
+other. Upgrading alone leaves your existing setup in place. VS Code also
+applies your shared User setting in remote windows unless Remote or Workspace
+settings override it.
+
+**Which snapshot path applies:** the most specific settings level wins, in the
+order Folder, then Workspace, then User or Remote. At each level, TokenGauge
+uses the shared `tokenGauge.claude.statuslineSnapshotPath` only if the
+per-machine value is empty or unset. To go back to the shared value, clear
+`tokenGauge.claude.statuslineSnapshotPathPerMachine` in this machine's settings.
+TokenGauge never removes or migrates either value automatically.
 
 The rest of this section is the manual route. You do not need it if the command
 worked, but it documents exactly what the command wrote, which is worth reading
@@ -426,7 +442,7 @@ Claude Code statusLine event
   → Claude Code runs your writer script           (via statusLine.command)
   → Claude Code sends status JSON to it on stdin
   → the script writes the snapshot JSON           (and may print a line back for Claude's own status bar)
-  → TokenGauge reads the configured snapshot path (via tokenGauge.claude.statuslineSnapshotPath)
+  → TokenGauge reads the snapshot at the path selected by the settings above
 ```
 
 So Claude Code is what *runs* the script on every statusLine refresh, and
@@ -437,8 +453,8 @@ TokenGauge only ever *reads* the snapshot the script leaves behind.
 | Path (example) | Set in | Who uses it | What it is |
 |----------------|--------|-------------|------------|
 | `~/.tokengauge/claude/claude-statusline-writer.mjs` | Claude Code `statusLine.command` | Claude Code **runs** it with `node` | the writer script Claude Code executes on each statusLine event |
-| `~/.tokengauge/claude/statusline-snapshot.json` | TokenGauge `tokenGauge.claude.statuslineSnapshotPath` | TokenGauge **reads** it | the JSON the script writes (*single-file mode*) |
-| `~/.tokengauge/claude/statusline-snapshots/` | TokenGauge `tokenGauge.claude.statuslineSnapshotPath` | TokenGauge **reads** it | a folder holding one snapshot per Claude session (*directory mode*) |
+| `~/.tokengauge/claude/statusline-snapshot.json` | TokenGauge `tokenGauge.claude.statuslineSnapshotPathPerMachine` | TokenGauge **reads** it | the JSON the script writes (*single-file mode*) |
+| `~/.tokengauge/claude/statusline-snapshots/` | TokenGauge `tokenGauge.claude.statuslineSnapshotPathPerMachine` | TokenGauge **reads** it | a folder holding one snapshot per Claude session (*directory mode*) |
 
 The main setup below uses those default paths so every command is
 copy-paste-safe. Advanced users can choose other paths, but then both Claude
@@ -498,7 +514,7 @@ exits non-zero.
 **Keeping your own status line.** Claude Code runs one `statusLine.command`, so
 the writer replaces whatever you had. To keep your own line as well, point
 `statusLine.command` at a small wrapper that feeds the writer and then prints
-whatever you want:
+whatever you want. This example is a Bash script:
 
 ```bash
 input=$(cat)
@@ -523,37 +539,38 @@ Two settings must point at different files:
 > use Claude Code's statusLine UI only if you explicitly point it at the
 > TokenGauge writer script.
 
-1. **Set TokenGauge to read the JSON snapshot**: set
-   `tokenGauge.claude.statuslineSnapshotPath` to the script's **output file**
-   (run **TokenGauge: Configure Cockpit**, or edit `settings.json`):
+1. **Set TokenGauge to read the JSON snapshot.**
+   Run **TokenGauge: Configure Cockpit** and choose **Claude settings**, or
+   edit VS Code's `settings.json`.
+   Set `tokenGauge.claude.statuslineSnapshotPathPerMachine` to the script's
+   **output file**. This is the setting **Set Up Claude statusLine** writes.
 
    WSL, Linux, macOS, or Git Bash:
    ```jsonc
    {
-     "tokenGauge.claude.statuslineSnapshotPath": "~/.tokengauge/claude/statusline-snapshot.json"
+     "tokenGauge.claude.statuslineSnapshotPathPerMachine": "~/.tokengauge/claude/statusline-snapshot.json"
    }
    ```
 
    Local Windows:
    ```jsonc
    {
-     "tokenGauge.claude.statuslineSnapshotPath": "C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json"
+     "tokenGauge.claude.statuslineSnapshotPathPerMachine": "C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json"
    }
    ```
 
    Do not set this TokenGauge setting to the writer file. Claude Code runs the
-   writer; TokenGauge reads the JSON snapshot the writer creates.
-   The generic Configure command opens a setup picker; the Claude card's
-   **Configure snapshot path** button opens this exact setting. Neither writes
-   settings automatically.
+   writer. TokenGauge reads the JSON snapshot the writer creates.
+   The Claude card's **Configure snapshot path** button shows both the shared
+   and per-machine settings. Neither the button nor the Configure command
+   changes your settings. Use the User tab in a local window or the Remote tab
+   in a WSL, Remote-SSH, or Dev Container window. If either path is set at the
+   Workspace or Folder level, change it there.
+
    If TokenGauge says the snapshot is missing, check that the JSON file exists:
    ```bash
    ls -l ~/.tokengauge/claude/statusline-snapshot.json
    ```
-   In WSL, Remote-SSH, or Dev Containers, set this in Remote or Workspace
-   settings for the window where TokenGauge runs. In Settings, check the User,
-   Remote, and Workspace tabs. Local desktop User settings can be different and
-   may not affect the remote extension host.
 2. **Edit Claude Code's settings file**: add or update this top-level block in
    `~/.claude/settings.json`. Merge it into the existing JSON object; do not
    delete unrelated settings. Use the absolute writer path printed by `realpath`
@@ -574,7 +591,7 @@ Two settings must point at different files:
    {
      "statusLine": {
        "type": "command",
-       "command": "node C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs --file C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json"
+       "command": "node \"C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs\" --file \"C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json\""
      }
    }
    ```
@@ -590,9 +607,9 @@ editor. The important part is that `statusLine.command` starts with `node ` and
 uses the absolute path to `claude-statusline-writer.mjs`, followed by either
 `--file` and the snapshot JSON path or `--dir` and the snapshot directory.
 
-Advanced: you can save the writer script or snapshot output elsewhere, but then
-update both Claude Code `statusLine.command` and TokenGauge
-`tokenGauge.claude.statuslineSnapshotPath` to the corresponding paths.
+**Advanced.** If you move the writer or its output, update the paths in Claude
+Code's `statusLine.command`. Point `tokenGauge.claude.statuslineSnapshotPathPerMachine`
+at the new output file or directory.
 
 On its next status refresh, Claude Code runs the script and the script writes the
 snapshot. Once Claude Code reports fresh rate-limit fields, TokenGauge's Claude
@@ -628,7 +645,7 @@ Claude Code sessions at once**. Start with single-file mode; it is the simplest.
   when you run several Claude Code sessions at once: TokenGauge keeps reliable
   multi-session presence and clearer diagnostics because it counts active
   per-session files instead of inferring from interleaved writes. Point
-  `tokenGauge.claude.statuslineSnapshotPath` at a directory such as
+  `tokenGauge.claude.statuslineSnapshotPathPerMachine` at a directory such as
   `~/.tokengauge/claude/statusline-snapshots/` instead of a file, and pass the
   same directory to the Node writer:
   ```json
@@ -661,6 +678,10 @@ a configured Claude statusLine snapshot and/or the explicit Codex probe opt-in.
 - `tokenGauge.claude.statuslineSnapshotPath`: where the cockpit reads the
   passive Claude statusLine snapshot you choose to write (the opt-in native
   bridge).
+- `tokenGauge.claude.statuslineSnapshotPathPerMachine`: the same path, kept
+  separately for each machine; **Set Up Claude statusLine** writes this one. See
+  [Set it up with one command](#set-it-up-with-one-command) for which value
+  applies.
 - `tokenGauge.providers.codex.nativeStatusProbe` (default `false`): the
   **explicit opt-in** for the local Codex native app-server probe. Off by
   default; nothing is spawned while off. When on and the Codex card is visible,
@@ -674,9 +695,17 @@ a configured Claude statusLine snapshot and/or the explicit Codex probe opt-in.
   Codex probes even if the native probe opt-in remains enabled.
 - `tokenGauge.display.showTechnicalDetails` (default `false`): shows the
   context-window meter and the provider-reported cost line on cockpit cards. Off
-  by default for a simpler card; warnings and the always-on provenance footer are
+  by default for a simpler card; warnings and the provenance footer are
   unaffected. Raw source and accuracy internals are not card elements; they
   appear in **TokenGauge: Cockpit Diagnostics**.
+- `tokenGauge.display.showProvenanceFooter` (default `true`): shows the
+  informational footer at the bottom of each provider card ("Reported by …" and
+  what TokenGauge reads). Set it to `false` to hide only that footer, on Claude
+  and Codex cards alike. Warnings, stale and error notes, risk and status
+  badges, and setup messages still show. The status bar hover still names the
+  agent that reported each value, **TokenGauge: Cockpit Diagnostics** is
+  unchanged, and **TokenGauge: Privacy & Data Report**, [PRIVACY.md](PRIVACY.md),
+  and [ACCURACY.md](ACCURACY.md) still describe what TokenGauge reads.
 - `tokenGauge.pollIntervalSeconds` (default `15`, range 10 to 15): how often the
   cockpit re-checks native status files and re-renders. These checks are local
   file reads. The Codex native probe is independent of this setting and waits at
@@ -710,9 +739,9 @@ commands are the primary surface; provider and local-data management commands ar
 **Setup:**
 
 - **TokenGauge: Set Up Claude statusLine**: write the Claude statusLine writer
-  to `~/.tokengauge/claude/`, validate it with `node --check`, write the
-  User-scope `tokenGauge.claude.statuslineSnapshotPath` for the extension host
-  where the command runs, and show the exact `statusLine` line to add to
+  to `~/.tokengauge/claude/`, check its syntax with VS Code's built-in Node
+  runtime, set `tokenGauge.claude.statuslineSnapshotPathPerMachine` in this
+  machine's settings, and show the exact `statusLine` line to add to
   `~/.claude/settings.json`. It does **not** edit your Claude config, write
   project settings, or change any privacy setting: the snapshot path is the only
   value it writes.
@@ -884,8 +913,9 @@ In practice that means:
 TokenGauge declares five accuracy labels — `exact`, `billing_authoritative`,
 `proxy_reported`, `partial`, `unknown` — and current v1 emits only
 `proxy_reported` and `unknown`. Cards surface the label as plain-language
-provenance ("Reported by Claude Code; not an official billing total"); the raw
-label ids appear in **TokenGauge: Cockpit Diagnostics** rather than on the card.
+provenance ("Reported by Claude Code; not an official billing total") by
+default; the raw label ids appear in **TokenGauge: Cockpit Diagnostics** rather
+than on the card.
 TokenGauge does not synthesize or estimate usage. When native data is unavailable
 the value reads unknown/unavailable. See [ACCURACY.md](ACCURACY.md) for the full
 taxonomy and limitations.

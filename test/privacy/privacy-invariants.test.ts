@@ -100,6 +100,7 @@ suite('Privacy invariant: Native Source Doctor report rendering', () => {
         remoteKind: 'remote',
         remoteLabel: PRIVACY_SENTINELS.fakeWindowsPath,
         claudeSnapshotScope: 'workspaceFolder',
+        claudeSnapshotPathSetting: 'none',
         codexProbeScope: 'workspace',
       },
       providers: [

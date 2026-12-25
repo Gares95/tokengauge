@@ -46,10 +46,8 @@ export const CLAUDE_PROVIDER_SETTINGS_QUERY =
 export const CODEX_PROVIDER_SETTINGS_QUERY =
   `${TOKEN_GAUGE_EXTENSION_SETTINGS_FILTER} Codex` as const;
 
-// id-scoped Settings queries for card-specific CTAs. `@id:<settingId>` focuses
-// Settings on that exact setting (read-only — it never sets a value).
-export const CLAUDE_SNAPSHOT_SETTING_QUERY =
-  '@id:tokenGauge.claude.statuslineSnapshotPath' as const;
+// Both snapshot settings share this prefix. An exact @id: search hides the per-machine one.
+export const CLAUDE_SNAPSHOT_SETTING_QUERY = 'tokenGauge.claude.statuslineSnapshotPath' as const;
 export const CODEX_PROBE_SETTING_QUERY =
   '@id:tokenGauge.providers.codex.nativeStatusProbe' as const;
 export const PROVIDER_CARD_VISIBILITY_SETTINGS_QUERY = 'tokenGauge.display.cards' as const;
@@ -200,8 +198,8 @@ async function openCodexSettings(
 export function remoteSettingsScopeMessage(remoteName: string): string {
   return (
     `TokenGauge is running in Remote: ${remoteName}. ` +
-    'Set this value in Remote or Workspace settings for this window. ' +
-    'Local User settings may not affect this window. In Settings, use the Remote tab or Workspace scope when available.'
+    'Your local User settings also apply in this window unless Remote or Workspace settings override them. ' +
+    'To use a different value in this window, set it on the Remote tab or in Workspace settings.'
   );
 }
 

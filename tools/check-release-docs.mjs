@@ -200,14 +200,14 @@ requirePhrases(
     'up to 32 hash-named snapshot files',
     'never deletes snapshot files',
     'claude-statusline-writer.mjs',
-    'node --check',
+    "VS Code's built-in Node runtime",
     'statusLine.command',
-    'User-scope `tokenGauge.claude.statuslineSnapshotPath`',
-    'Workspace or Remote overrides can still win',
+    "`tokenGauge.claude.statuslineSnapshotPathPerMachine` in this machine's settings",
+    'Folder, then Workspace, then User or Remote',
     '--file /home/YOUR_USER/.tokengauge/claude/statusline-snapshot.json',
     '--dir /home/YOUR_USER/.tokengauge/claude/statusline-snapshots',
-    'node C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs',
-    '--file C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json',
+    'node \\"C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs\\"',
+    '--file \\"C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json\\"',
     'C:/Users/YOUR_USER/.tokengauge/claude/statusline-snapshot.json',
     'do not run bare `/statusline`',
     'Use the absolute writer path',
@@ -217,6 +217,7 @@ requirePhrases(
     'tokenGauge.providers.codex.nativeStatusProbe',
     'tokenGauge.display.cards.claude.visible',
     'tokenGauge.display.cards.codex.visible',
+    'tokenGauge.display.showProvenanceFooter',
     'No cards visible',
     '`· Codex 42% weekly`',
     'Codex shows `off` only when the probe is disabled',
@@ -317,6 +318,20 @@ requirePhrases(
     'an idle Claude Code session reads stale after about 5 minutes',
   ],
   'missing-idle-staleness-guidance',
+);
+
+// missing-writer-update-guidance: the writer runs from a COPY on the user's
+// machine, so an extension update never reaches it. The writer doc must keep
+// telling users how to refresh that copy, including the caveat that re-running
+// the setup command resets the snapshot path to the single-file default.
+requirePhrases(
+  'docs/claude-statusline-writer.md',
+  [
+    'Updating TokenGauge does not update a writer that is already on your machine',
+    'run **TokenGauge: Set Up Claude statusLine** again',
+    'points `tokenGauge.claude.statuslineSnapshotPathPerMachine` back at the single snapshot file',
+  ],
+  'missing-writer-update-guidance',
 );
 
 {
@@ -589,10 +604,18 @@ for (const file of SETUP_GUIDES) {
     ],
     'missing-guide-truth-markers',
   );
+  // The Windows copy instruction quotes the end marker once. A second marker
+  // or a pasted writer must still fail, including in the same guide.
+  const outsideCopyInstruction =
+    file === 'docs/setup/windows.md'
+      ? content.replace('through the `// TOKENGAUGE_STATUSLINE_WRITER_END` line', '')
+      : content;
+  if (outsideCopyInstruction.toLowerCase().includes('tokengauge_statusline')) {
+    fail('stale-guide-claim', file);
+  }
   forbidPhrases(
     file,
     [
-      'tokengauge_statusline',
       'claude-statusline-writer.example.sh',
       "jq -r '.statusline.command'",
       'cross-platform verified',
@@ -658,9 +681,9 @@ const REFERENCE_DOCS = {
     'as soon as Claude Code reports',
   ],
   'docs/remote-setups.md': [
-    // 'desktop' is load-bearing: "User settings" names a different file in a
-    // remote window than on the desktop, and conflating them sent users to edit
-    // the wrong machine's settings.
+    // 'desktop' is load-bearing: the page must name the local desktop User
+    // settings explicitly, which also apply in remote windows unless Remote or
+    // Workspace settings override them.
     'Local desktop User settings',
     'Same-host setup is preferred',
     'Cross-host paths',

@@ -32,13 +32,17 @@ WSL, so the writer must run with WSL's own Node.
 ## 1. Create the writer (inside WSL)
 
 > **Fastest route:** run **TokenGauge: Set Up Claude statusLine** from the VS Code
-> Command Palette (`Ctrl+Shift+P`, or `Cmd+Shift+P` on macOS) instead. It writes the same writer file, validates it, and sets
-> the User-scope snapshot path for the WSL extension host, leaving you only the
-> `statusLine` line to add to your own Claude settings. Workspace or Remote
-> overrides can still win, so check Settings or Diagnostics if the card stays
-> empty. Run it from a VS Code
-> window attached to WSL, so the file lands on that side. The steps below are the
-> manual equivalent.
+> Command Palette (`Ctrl+Shift+P`, or `Cmd+Shift+P` on macOS) instead. It writes
+> the same writer file, checks its syntax with VS Code's built-in Node runtime,
+> and stores the snapshot path for this WSL machine
+> (`tokenGauge.claude.statuslineSnapshotPathPerMachine`, kept in the WSL remote's
+> settings), leaving you only the `statusLine` line to add to your own Claude
+> settings. Your local Windows settings are not changed. A Workspace or Folder
+> value can still take precedence, so check Settings or Diagnostics if the card
+> stays empty. Run it from a VS Code window attached to WSL, so the file lands on
+> that side. Using native Windows as well? See
+> [Set it up with one command](../../README.md#set-it-up-with-one-command). The
+> steps below are the manual equivalent.
 
 Use the `## WSL, Linux, macOS, or Git Bash` block in
 [The Claude statusLine writer](../claude-statusline-writer.md), run from a WSL
@@ -72,16 +76,16 @@ node -e 'const fs=require("node:fs"); const s=JSON.parse(fs.readFileSync(process
 **TokenGauge: Set Up Claude statusLine** sets this for you when you run it from
 the Remote WSL window; skip to the next section if you did.
 
-To set it by hand, set `tokenGauge.claude.statuslineSnapshotPath` to
-`/home/YOUR_USER/.tokengauge/claude/statusline-snapshot.json` from **inside the
-Remote WSL window**, in that window's own User settings or in Remote/Workspace
+To set it by hand from **inside the Remote WSL window**, set
+`tokenGauge.claude.statuslineSnapshotPathPerMachine` to
+`/home/YOUR_USER/.tokengauge/claude/statusline-snapshot.json`; VS Code keeps it in
+the WSL remote's settings. You can instead set
+`tokenGauge.claude.statuslineSnapshotPath` on the Remote tab or in Workspace
 settings.
 
-The distinction that matters is *which machine's* settings file you are editing,
-not which tab is called "User". A Remote WSL window reads WSL-side settings, so
-the **local Windows** User settings you see on the desktop may not affect it;
-this scope split is normal VS Code behavior (use **Preferences: Open Remote
-Settings (JSON)**).
+VS Code also applies your local Windows User value of
+`tokenGauge.claude.statuslineSnapshotPath` in WSL windows unless a Remote or
+Workspace value overrides it (use **Preferences: Open Remote Settings (JSON)**).
 
 ## Directory mode (multiple Claude sessions)
 

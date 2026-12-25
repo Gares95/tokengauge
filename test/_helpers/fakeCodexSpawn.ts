@@ -49,7 +49,12 @@ export type FakeAppServerBehaviour =
   | 'exit-early'
   | 'close-stdin'
   | 'stdin-deaf'
-  | 'out-of-range-reset';
+  | 'out-of-range-reset'
+  | 'error-initialize'
+  | 'error-ratelimits';
+
+// The canary the `error-*` fakes put in their error message and data.
+export const FAKE_ERROR_REPLY_CANARY = 'TG-CANARY-ERRREPLY-401';
 
 export type FakeLauncherMode = 'wait' | 'exit-first' | 'deaf-child';
 
@@ -610,8 +615,8 @@ function pidExists(pid: number): boolean {
 }
 
 async function pollUntil(condition: () => boolean, boundMs: number): Promise<boolean> {
-  const deadline = Date.now() + boundMs;
-  while (!condition() && Date.now() < deadline) {
+  const deadline = performance.now() + boundMs;
+  while (!condition() && performance.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   return condition();

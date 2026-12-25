@@ -114,7 +114,12 @@ suite('Command palette', () => {
     const result = await runNativeSourceDoctor({
       buildReport: () => ({
         generatedAtMs: Date.parse('2026-09-03T12:00:00.000Z'),
-        host: { remoteKind: 'local', claudeSnapshotScope: 'default', codexProbeScope: 'default' },
+        host: {
+          remoteKind: 'local',
+          claudeSnapshotScope: 'default',
+          claudeSnapshotPathSetting: 'none',
+          codexProbeScope: 'default',
+        },
         providers: [
           {
             provider: 'codex',

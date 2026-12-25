@@ -24,7 +24,26 @@ export interface ClaudeNativeSourceDoctorInput {
   readonly hasher: IdHasher;
   readonly now: () => Date;
   readonly readStatsCacheCandidates?: typeof defaultReadStatsCacheCandidates;
+  // The extension host's platform, for the other-system path hint only.
+  readonly platform: NodeJS.Platform;
 }
+
+// Only forms that cannot be a local path on this host count: a drive-letter or
+// UNC path on Linux/macOS, a single-leading-slash POSIX path on Windows.
+// Everything else (`~`, relative, `//server/share`, `/mnt/...`) stays generic.
+export function otherSystemPathForm(
+  rawPath: string,
+  platform: NodeJS.Platform,
+): 'windows' | 'posix' | undefined {
+  const value = rawPath.trim();
+  if (platform === 'win32') {
+    return /^\/(?!\/)/.test(value) ? 'posix' : undefined;
+  }
+  return /^[A-Za-z]:[\\/]/.test(value) || /^\\\\/.test(value) ? 'windows' : undefined;
+}
+
+const OTHER_SYSTEM_ACTION =
+  "The configured snapshot path looks like a path for another operating system (for example a WSL path in a native Windows window). Run Set Up Claude statusLine in this window, or set this window's own path.";
 
 function windowsOf(candidate: SourceCandidate | undefined): string {
   if (candidate === undefined) return 'none';
@@ -257,7 +276,22 @@ export function checkClaudeNativeSource(
     findings.push(directoryFinding(result.status, result.activeWriters, result.candidate));
   } else {
     const result = readStatuslineSnapshotCandidate(configured, input);
-    findings.push(singleFileFinding(result.status, result.candidate, input.now().getTime()));
+    const finding = singleFileFinding(result.status, result.candidate, input.now().getTime());
+    const otherSystem =
+      finding.ruleId === 'doctor_claude_snapshot_missing' &&
+      otherSystemPathForm(configured, input.platform) !== undefined;
+    findings.push(
+      otherSystem
+        ? {
+            ...finding,
+            action: OTHER_SYSTEM_ACTION,
+            facts: [
+              ...(finding.facts ?? []),
+              { name: 'configured path form', value: 'another operating system' },
+            ],
+          }
+        : finding,
+    );
   }
 
   findings.push(statsCacheFinding(input));

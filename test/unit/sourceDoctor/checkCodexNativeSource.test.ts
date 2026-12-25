@@ -529,6 +529,8 @@ const PREVIOUS_RESULTS: Record<CodexPreviousResult, true> = {
 const SCOPES: Record<NativeSourceDoctorSettingsScope, true> = {
   default: true,
   user: true,
+  remote: true,
+  userOrRemote: true,
   workspace: true,
   workspaceFolder: true,
 };

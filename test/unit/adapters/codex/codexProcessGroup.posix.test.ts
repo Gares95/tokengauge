@@ -73,8 +73,8 @@ function isAlive(pid: number): boolean {
 }
 
 async function waitFor(condition: () => boolean, boundMs = POLL_BOUND_MS): Promise<boolean> {
-  const deadline = Date.now() + boundMs;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + boundMs;
+  while (performance.now() < deadline) {
     if (condition()) return true;
     await new Promise((resolve) => setTimeout(resolve, POLL_STEP_MS));
   }
@@ -379,14 +379,14 @@ suite('Codex process group — POSIX signalling failures', () => {
     const watchdogGuard = makeGuard(path.join(root, 'watchdog'), { plan: {} });
     const exitsFirst = scriptedLeader(10, 5);
     const watchdogReports: CodexChildCleanup[] = [];
-    const watchdogStart = Date.now();
+    const watchdogStart = performance.now();
     await runGuardedExchange(
       { ...request(watchdogGuard.root, new AbortController().signal), timeoutMs: 50 },
       { ...watchdogGuard, spawn: exitsFirst.spawn, kill: exitsFirst.kill },
       { cleanup: (value) => watchdogReports.push(value) },
     );
     assert.ok(await waitFor(() => ended(watchdogReports), CLEANUP_WAIT_MS));
-    assert.ok(await waitFor(() => Date.now() - watchdogStart > 150));
+    assert.ok(await waitFor(() => performance.now() - watchdogStart > 150));
 
     // Cancelled before its exit: the leader is still ours, so the group ends once.
     fs.mkdirSync(path.join(root, 'cancel'));

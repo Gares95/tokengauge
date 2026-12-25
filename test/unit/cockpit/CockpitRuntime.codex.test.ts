@@ -39,6 +39,7 @@ import {
   cleanupEvidenceSeen,
   createGuardedProbeRun,
   createGuardedSpawn,
+  FAKE_ERROR_REPLY_CANARY,
   type FakeAppServerBehaviour,
   type GuardedSpawn,
   type GuardedSpawnOptions,
@@ -681,6 +682,109 @@ suite('Cockpit runtime — held Codex values stay anchored to their evidence', (
     );
   });
 
+  // An error reply after a valid value takes the codex_probe_failed path, and
+  // nothing of the reply reaches the result, the attempt, diagnostics, the
+  // Doctor or the card.
+  test('An error reply from the guarded fake app-server keeps the value last known and surfaces none of the reply', async function () {
+    this.timeout(PROCESS_TEST_TIMEOUT_MS);
+    const valid = startGuard('reply');
+    const erroring = startGuard('error-ratelimits');
+    let wallMs = NOW_MS;
+    const recorder = createCodexProbeAttemptRecorder({ now: () => new Date(wallMs) });
+    const sink: SinkEntry[] = [];
+    const deps = {
+      now: () => new Date(wallMs),
+      recorder,
+      diagnostics: {
+        record: (entry: SinkEntry) => {
+          sink.push(entry);
+        },
+      },
+    };
+    const validRun = createGuardedProbeRun(valid, deps);
+    const errorRun = createGuardedProbeRun(erroring, deps);
+    let attempts = 0;
+    const pipeline = codexPipeline([], NOW_MS, (signal) => {
+      attempts += 1;
+      return attempts === 1 ? validRun(signal) : errorRun(signal);
+    });
+    const tickAt = (atMs: number): Promise<CodexTick> => {
+      wallMs = atMs;
+      return pipeline.tick(atMs);
+    };
+
+    assertTick(
+      await tickAt(NOW_MS),
+      {
+        freshness: 'fresh',
+        reason: undefined,
+        producedAtMs: NOW_MS,
+        bar: 'TG: Codex 6% 5h',
+        step: 'codex_retention_held_fresh',
+        tier: 'fresh',
+      },
+      'valid value from the fake app-server',
+    );
+    const failed = await tickAt(NOW_MS + 60 * SECOND);
+    assertTick(
+      failed,
+      {
+        freshness: 'degraded',
+        reason: 'codex_probe_temporarily_unavailable',
+        producedAtMs: NOW_MS,
+        bar: 'TG: Codex 6% 5h (last known)',
+        step: 'codex_retention_retained_degraded',
+        tier: 'retained',
+      },
+      'error reply',
+    );
+    const returned = pipeline.probeReturns.at(-1);
+    assert.equal(returned?.length, 1);
+    assert.equal(returned?.[0]?.sourceTier, 'unknown');
+    assert.equal(returned?.[0]?.unavailableReason, 'codex_probe_failed');
+    await erroring.children[0].closed;
+
+    const attempt = recorder.snapshot();
+    assert.equal(attempt.outcome, 'failed');
+    const retention = pipeline.runtime.codexRetention.diagnosticsSnapshot();
+    const published = cardsCarryCodexValue(pipeline.posts.at(-1) ?? []);
+    const doctor = renderNativeSourceDoctorReport({
+      generatedAtMs: NOW_MS,
+      host: {
+        remoteKind: 'local',
+        claudeSnapshotScope: 'default',
+        claudeSnapshotPathSetting: 'none',
+        codexProbeScope: 'user',
+      },
+      providers: [
+        checkCodexNativeSource({
+          visible: true,
+          configuredProbeEnabled: true,
+          effectiveProbeEnabled: true,
+          effectiveScope: 'user',
+          loop: pipeline.runtime.loop.diagnosticsSnapshot(),
+          retention,
+          codexValuePublished: published,
+          attempt,
+        }),
+      ],
+    }).body;
+    assert.equal(doctor.includes('codex_protocol_drift'), false, 'never reported as drift');
+    const surfaces = {
+      result: JSON.stringify(pipeline.probeReturns),
+      attempt: JSON.stringify(attempt),
+      diagnostics: JSON.stringify(sink),
+      cockpitDiagnostics: codexProbeDiagnosticsLines(attempt).join('\n'),
+      retention: JSON.stringify(retention),
+      doctor,
+      cards: JSON.stringify(pipeline.posts),
+    };
+    for (const [surface, text] of Object.entries(surfaces)) {
+      assert.equal(text.includes(FAKE_ERROR_REPLY_CANARY), false, `canary in ${surface}`);
+      assert.equal(/Unauthorized|-32603/.test(text), false, `error text in ${surface}`);
+    }
+  });
+
   test('An out-of-range reset from the guarded fake app-server leaves the held value last known, never fresh', async function () {
     this.timeout(PROCESS_TEST_TIMEOUT_MS);
     const valid = startGuard('reply');
@@ -1095,8 +1199,8 @@ const WAIT_STEP_MS = 25;
 const WAIT_BOUND_MS = 5_000;
 
 async function waitFor(condition: () => boolean, boundMs = WAIT_BOUND_MS): Promise<boolean> {
-  const deadline = Date.now() + boundMs;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + boundMs;
+  while (performance.now() < deadline) {
     if (condition()) return true;
     await new Promise((resolve) => setTimeout(resolve, WAIT_STEP_MS));
   }
@@ -1246,7 +1350,12 @@ suite('Cockpit runtime — Codex probe attempt diagnostics', () => {
     const cockpit = codexProbeDiagnosticsLines(attempt).join('\n');
     const doctor = renderNativeSourceDoctorReport({
       generatedAtMs: NOW_MS,
-      host: { remoteKind: 'local', claudeSnapshotScope: 'default', codexProbeScope: 'user' },
+      host: {
+        remoteKind: 'local',
+        claudeSnapshotScope: 'default',
+        claudeSnapshotPathSetting: 'none',
+        codexProbeScope: 'user',
+      },
       providers: [
         checkCodexNativeSource({
           visible: true,

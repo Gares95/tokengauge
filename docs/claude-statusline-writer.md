@@ -4,7 +4,8 @@ The script that feeds TokenGauge's Claude card, and how to create it by hand.
 
 > **You usually do not need this page.** Run **TokenGauge: Set Up Claude statusLine**
 > from the Command Palette (`Ctrl+Shift+P`, or `Cmd+Shift+P` on macOS) and it writes
-> this exact file for you, validates it, and sets the snapshot path. See
+> this exact file for you, checks its syntax with VS Code's built-in Node runtime,
+> and sets this machine's snapshot path. See
 > [Claude Code setup](../README.md#claude-code-setup) in the README.
 >
 > This page exists for two reasons: to create the writer yourself, on a custom
@@ -43,6 +44,24 @@ The timestamp records when the writer sanitized and wrote the snapshot. It does
 not prove that the provider limits changed at that instant. Do not enable Claude
 Code `statusLine.refreshInterval` only to make TokenGauge appear fresher unless
 the snapshot schema can distinguish source capture time from writer time.
+
+## Updating the writer
+
+Updating TokenGauge does not update a writer that is already on your machine.
+Claude Code runs the copy your `statusLine.command` points at, not the writer
+inside the extension, so writer fixes reach you only when you replace that copy:
+
+- If the setup command created your writer and you use the single snapshot file
+  it configured, run **TokenGauge: Set Up Claude statusLine** again. It
+  overwrites `~/.tokengauge/claude/claude-statusline-writer.mjs` with the
+  current writer.
+- If you use directory mode (`--dir`) or keep the writer at a custom path,
+  replace the file your `statusLine.command` runs with the body below, then run
+  `node --check` on it. Re-running the setup command in that case points
+  `tokenGauge.claude.statuslineSnapshotPathPerMachine` back at the single snapshot file,
+  which no longer matches your `--dir` command.
+
+Your `statusLine.command` stays the same either way.
 
 ## WSL, Linux, macOS, or Git Bash
 
@@ -255,9 +274,15 @@ async function readStdin() {
 
 // A window contributes a part only when it carries a real percentage. A window
 // Claude Code did not report is omitted, never rendered as 0%.
+//
+// Claude Code reports used_percentage as a JSON number that can carry binary
+// floating-point noise, such as 28.000000000000004. The line shows whole
+// percentages, rounded the same way the TokenGauge cockpit card and status bar
+// round them, so every surface shows the same number. Only this text is
+// rounded: the snapshot keeps the value exactly as Claude Code reported it.
 function windowPart(window, label) {
   const used = window?.used_percentage;
-  return typeof used === 'number' ? `${used}% ${label}` : undefined;
+  return typeof used === 'number' ? `${Math.round(used)}% ${label}` : undefined;
 }
 
 // Claude Code reports rate_limits only for Claude.ai subscription sessions, and
@@ -308,28 +333,33 @@ path with `node`.
 ## PowerShell
 
 The writer body is the same on every platform, so this page carries it once, in
-the block above. On Windows, copy that block, then run this in PowerShell to save
-and verify it. `Get-Clipboard` writes exactly what you copied, so there is no
-second copy of the writer to drift out of step with the first.
+the block above. On Windows, copy only the writer body from that block, from the
+first `import` line through the `// TOKENGAUGE_STATUSLINE_WRITER_END` line.
+Leave out the surrounding shell commands. Run the following in PowerShell
+to save and verify the writer. Windows PowerShell 5.1
+`Set-Content -Encoding utf8` adds a byte-order mark and CRLF line endings; Node
+accepts both.
 
 ```powershell
 $writer = Join-Path $HOME ".tokengauge\claude\claude-statusline-writer.mjs"
 New-Item -ItemType Directory -Force -Path (Split-Path $writer) | Out-Null
 
-# copy the writer block above first, then:
+# Copy from the first import through the // TOKENGAUGE_STATUSLINE_WRITER_END line.
 Get-Clipboard | Set-Content -Path $writer -Encoding utf8
 
 node --check $writer
 (Resolve-Path $writer).Path
 ```
 
-If `node --check` reports an error, the clipboard did not capture the whole
-block; copy it again from the first `import` line to the final `}` and re-run.
+If `node --check` reports an error, copy the writer body again from the first
+`import` line through the `// TOKENGAUGE_STATUSLINE_WRITER_END` line, including
+the `});` just above it. Run the PowerShell commands again.
 You can also paste the block into the file with any editor, saving as UTF-8.
 
 Use the absolute path printed by `Resolve-Path` in Claude Code's
 `statusLine.command`. A local Windows path can be written with forward slashes
-in JSON, for example `C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs`.
+in JSON; quote it, as the setup command does, for example
+`node "C:/Users/YOUR_USER/.tokengauge/claude/claude-statusline-writer.mjs"`.
 
 A fuller Windows walkthrough, with screenshots, lives in the
 [Windows (PowerShell) setup guide](setup/windows.md).
