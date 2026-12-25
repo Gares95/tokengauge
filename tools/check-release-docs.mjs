@@ -305,8 +305,8 @@ requirePhrases(
     'a limitation of judging freshness by clock time, not a sign of a new write',
     'the strict snapshot schema rejects it',
     "does not refresh that value's freshness",
-    'in single-file mode the Source Doctor reports which',
-    "does not check each writer's timestamp yet",
+    'in both modes the Source Doctor reports which',
+    "checks each contributing writer's timestamp",
   ],
   'missing-idle-staleness-guidance',
 );

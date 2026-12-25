@@ -128,20 +128,23 @@ suite('Snapshot disk boundary', () => {
     const info = await inspectSnapshot(path);
     assert.ok(info);
     await writeFile(other, '{}');
-    try {
-      await symlink(dir, alias, 'dir');
-      await symlink(other, join(dir, '01234567-11111111.json'), 'file');
-      const scan = await scanOnDisk(alias, Date.now());
-      assert.equal(scan.status, 'complete');
-      assert.equal(scan.active.length, 1);
-      await unlink(path);
-      await symlink(other, path, 'file');
-    } catch (error) {
-      if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM')
-        throw error;
-      console.warn('Windows symlink creation denied (EPERM)');
-      this.skip();
-    }
+    const link = async (target: string, name: string, type: 'file' | 'dir') => {
+      try {
+        await symlink(target, name, type);
+      } catch (error) {
+        if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM')
+          throw error;
+        console.warn('Windows symlink creation denied (EPERM)');
+        this.skip();
+      }
+    };
+    await link(dir, alias, 'dir');
+    await link(other, join(dir, '01234567-11111111.json'), 'file');
+    const scan = await scanOnDisk(alias, Date.now());
+    assert.equal(scan.status, 'complete');
+    assert.equal(scan.active.length, 1);
+    await unlink(path);
+    await link(other, path, 'file');
     assert.equal(await inspectSnapshot(path), undefined);
     assert.equal(await readSnapshotBody(path, info), undefined);
   });

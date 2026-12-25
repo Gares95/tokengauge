@@ -1,36 +1,14 @@
 import { lstat, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+  type DirectoryObservation,
   evaluateActiveWriters,
-  type SnapshotDirectoryReadResult,
+  type SnapshotObservation,
 } from '../core/cockpit/readSnapshotDirectory';
-import {
-  readStatuslineSnapshotCandidate,
-  type StatuslineSnapshotReadResult,
-} from '../core/cockpit/readStatuslineSnapshot';
-import type {
-  DirectoryFailure,
-  DirectoryScan,
-  SnapshotMetadata,
-} from '../core/cockpit/scanSnapshotDirectory';
+import { readStatuslineSnapshotCandidate } from '../core/cockpit/readStatuslineSnapshot';
+import type { DirectoryScan, SnapshotMetadata } from '../core/cockpit/scanSnapshotDirectory';
 import type { IdHasher } from '../security/IdHasher';
 import { OVERSIZE, readSnapshotBody, type SnapshotBody, scanOnDisk } from './snapshotDisk';
-
-export type DirectoryObservation = {
-  mode: 'directory';
-  historical?: number;
-  futureDated?: number;
-} & (
-  | SnapshotDirectoryReadResult
-  | { status: DirectoryFailure | 'snapshot_too_large'; presence?: number; candidate?: never }
-);
-
-export type SnapshotObservation =
-  | DirectoryObservation
-  | ({ mode: 'file' } & (
-      | StatuslineSnapshotReadResult
-      | { status: 'snapshot_too_large'; candidate?: never }
-    ));
 
 export async function readScannedDirectory(
   scan: DirectoryScan,
@@ -53,7 +31,17 @@ export async function readScannedDirectory(
     }
     bodies.push(body);
   }
-  return { mode: 'directory', ...counts, ...evaluateActiveWriters(bodies, hasher, nowMs) };
+  const result = evaluateActiveWriters(bodies, hasher, nowMs);
+  if (result.presence > 0 && !result.candidate) {
+    return {
+      mode: 'directory',
+      ...counts,
+      status: 'snapshot_dir_unusable',
+      presence: result.presence,
+      activeWriters: 0,
+    };
+  }
+  return { mode: 'directory', ...counts, ...result };
 }
 
 export async function readConfiguredSnapshot(

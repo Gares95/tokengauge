@@ -167,24 +167,19 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
       return undefined;
     }
     const [
-      {
-        gatherNativeCockpitCandidates,
-        resolveStatuslineSnapshotPath,
-        MAX_SNAPSHOT_FILES,
-        SNAPSHOT_FILE_PATTERN,
-      },
+      { gatherNativeCockpitCandidates, resolveStatuslineSnapshotPath },
       { createCockpitRuntime },
       { createCodexProbeRun },
       { homedir },
       { join },
-      { readFileSync, readdirSync, statSync },
+      { readConfiguredSnapshot },
     ] = await Promise.all([
       import('./cockpit/gatherNativeCockpitCandidates.js'),
       import('./cockpit/CockpitRuntime.js'),
       import('./adapters/codex/codexProbeRun.js'),
       import('node:os'),
       import('node:path'),
-      import('node:fs'),
+      import('./cockpit/readConfiguredSnapshot.js'),
     ]);
 
     const sm = secretManager as SecretManager;
@@ -223,35 +218,7 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
             statsCachePath,
             hasher,
             now: () => new Date(),
-            readFile: (p) => readFileSync(p, 'utf8'),
-            // Per-session directory mode: the SAME setting may point at a
-            // TokenGauge-owned snapshot directory (one file per session). The
-            // lister reads ONLY that directory, non-recursively, pattern-filters
-            // the hash-derived names BEFORE stat'ing, and caps the count — no
-            // broad scanning by construction. A missing/unreadable path is
-            // simply "not a directory" (single-file mode decides the rest).
-            isDirectory: (p) => {
-              try {
-                return statSync(p).isDirectory();
-              } catch {
-                return false;
-              }
-            },
-            listDir: (p) => {
-              const out: Array<{ name: string; mtimeMs: number }> = [];
-              for (const name of readdirSync(p)) {
-                if (!SNAPSHOT_FILE_PATTERN.test(name)) continue;
-                if (out.length >= MAX_SNAPSHOT_FILES) break;
-                try {
-                  const st = statSync(join(p, name));
-                  if (st.isFile()) out.push({ name, mtimeMs: st.mtimeMs });
-                } catch {
-                  // per-file races (deleted mid-list) fail closed for that file
-                }
-              }
-              return out;
-            },
-            join,
+            readSnapshot: readConfiguredSnapshot,
             diagnostics,
             codexProbeEnabled: cockpitProbeEnabled,
           }),
@@ -598,13 +565,13 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
         { buildNativeSourceDoctorReportFromHost },
         { homedir },
         { join },
-        fs,
+        { readConfiguredSnapshot },
       ] = await Promise.all([
         import('./commands/nativeSourceDoctor.js'),
         import('./commands/nativeSourceDoctorReportBuilder.js'),
         import('node:os'),
         import('node:path'),
-        import('node:fs'),
+        import('./cockpit/readConfiguredSnapshot.js'),
       ]);
       return runNativeSourceDoctor({
         buildReport: async () =>
@@ -633,30 +600,8 @@ export function activate(context: vscode.ExtensionContext): TokenGaugeTestApi | 
             now: () => new Date(),
             homedir,
             join,
-            readFile: (location) => fs.readFileSync(location, 'utf8'),
-            isDirectory: (location) => {
-              try {
-                return fs.statSync(location).isDirectory();
-              } catch {
-                return false;
-              }
-            },
-            listDir: (location) => fs.readdirSync(location),
+            readSnapshot: readConfiguredSnapshot,
             platform: process.platform,
-            fileMtimeMs: (location) => {
-              try {
-                return fs.statSync(location).mtimeMs;
-              } catch {
-                return undefined;
-              }
-            },
-            isFile: (location) => {
-              try {
-                return fs.statSync(location).isFile();
-              } catch {
-                return false;
-              }
-            },
           }),
         renderReport: async (report) => {
           const doc = await vscode.workspace.openTextDocument({

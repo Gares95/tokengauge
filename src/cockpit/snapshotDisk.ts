@@ -40,6 +40,7 @@ export async function readSnapshotBody(
     close(): Promise<void>;
   }> = open,
 ): Promise<SnapshotBody> {
+  let oversized = false;
   try {
     const file = await openFile(
       path,
@@ -48,7 +49,10 @@ export async function readSnapshotBody(
     try {
       const current = await file.stat({ bigint: true });
       if (!current.isFile() || current.dev !== expected.dev || current.ino !== expected.ino) return;
-      if (current.size > BigInt(MAX_SNAPSHOT_BYTES)) return OVERSIZE;
+      if (current.size > BigInt(MAX_SNAPSHOT_BYTES)) {
+        oversized = true;
+        return OVERSIZE;
+      }
       // A regular file can grow after fstat. One extra byte detects overflow even on short reads.
       const bytes = Buffer.alloc(MAX_SNAPSHOT_BYTES + 1);
       let offset = 0;
@@ -57,12 +61,14 @@ export async function readSnapshotBody(
         if (bytesRead === 0) return bytes.toString('utf8', 0, offset);
         offset += bytesRead;
       }
+      oversized = true;
       return OVERSIZE;
     } finally {
       await file.close();
     }
   } catch {
-    return undefined;
+    // A close failure must not downgrade an overflow into an ordinary unusable writer.
+    return oversized ? OVERSIZE : undefined;
   }
 }
 

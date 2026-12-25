@@ -24,6 +24,24 @@ import type { AccuracyLabel, AgentId, ProviderId } from '../usage/NativeUsageTax
 
 export type Confidence = 'low' | 'medium' | 'high';
 
+export const SNAPSHOT_INCOMPLETE_REASONS = [
+  'snapshot_dir_too_many_entries',
+  'snapshot_dir_too_many_files',
+  'snapshot_dir_too_many_active',
+  'snapshot_dir_scan_incomplete',
+  'snapshot_dir_unreadable',
+  'snapshot_dir_unusable',
+  'snapshot_too_large',
+] as const;
+
+export type SnapshotIncompleteReason = (typeof SNAPSHOT_INCOMPLETE_REASONS)[number];
+
+export function isSnapshotIncomplete(
+  reason: string | undefined,
+): reason is SnapshotIncompleteReason {
+  return SNAPSHOT_INCOMPLETE_REASONS.some((known) => known === reason);
+}
+
 // Documented reasons a field is unavailable or degraded. Closed set so the
 // report and diagnostics never echo a free-form (potentially leaky) message.
 // Exported as a runtime tuple (not just a type) so the cockpit message
@@ -86,6 +104,7 @@ export const COCKPIT_FIELD_REASONS = [
   // scraped. Distinct from the never-configured / probe-disabled / stale states.
   'codex_context_unavailable',
   'statusline_snapshot_not_configured',
+  ...SNAPSHOT_INCOMPLETE_REASONS,
   // The configured Claude statusLine snapshot was read and parsed safely, but
   // Claude Code did not report any 5h/weekly rate-limit windows in that sample.
   // This is NOT a path/configuration failure and must not be shown as one.
@@ -157,6 +176,7 @@ export const COCKPIT_REASON_PRIORITY: readonly CockpitFieldReason[] = [
   'no_source',
   'no_candidate',
   'statusline_snapshot_not_configured',
+  ...SNAPSHOT_INCOMPLETE_REASONS,
   'statusline_snapshot_missing_rate_limits',
   'codex_native_status_unavailable',
   'codex_probe_disabled',

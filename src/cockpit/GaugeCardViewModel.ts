@@ -30,7 +30,9 @@ import {
   type CockpitWindow,
   deriveRisk,
   emptyCockpitState,
+  isSnapshotIncomplete,
   type RiskLevel,
+  SNAPSHOT_INCOMPLETE_REASONS,
 } from '../core/cockpit/CockpitState';
 import { resolve, type SourceCandidate } from '../core/cockpit/SourcePriorityResolver';
 import type { SourceTier } from '../core/sources/SourceTier';
@@ -374,6 +376,7 @@ function withBlockerReason(
 // - snapshot_incomplete_after_valid: snapshot present but valueless after valid.
 const DEGRADED_WITH_VALUE_REASONS: ReadonlySet<CockpitFieldReason> = new Set([
   'snapshot_writer_collision',
+  ...SNAPSHOT_INCOMPLETE_REASONS,
   'native_temporarily_unavailable',
   'snapshot_incomplete_after_valid',
   // The Codex probe retention reasons retain the last-known
@@ -471,6 +474,8 @@ function viewModelFromState(
   // weekly account-level gauges stay conservative-stable; the SESSION-LOCAL
   // context gauge must be muted rather than alternating.
   const isCollision = blockerReason === 'snapshot_writer_collision';
+  const incomplete = isSnapshotIncomplete(blockerReason);
+  const muteDetails = isCollision || incomplete;
   // A degraded-with-retained-value reason (collision / native_temporarily_unavailable
   // / snapshot_incomplete_after_valid) keeps the value and surfaces the reason,
   // distinct from the absence blockers handled by withBlockerReason. It is never
@@ -494,16 +499,20 @@ function viewModelFromState(
     : withRetainedValueReason(withBlockerReason(sessionBase, blockerReason), blockerReason);
   const weekly = retainedWeeklyOnly
     ? withRetainedValueReason(weeklyBase, blockerReason)
-    : withBlockerReason(weeklyBase, blockerReason);
-  const context = codexContextReason(
-    agent,
-    mutedContextOnCollision(
-      withBlockerReason(contextGauge(state.context), blockerReason),
-      isCollision,
-    ),
-    state.session.usedPct,
-    state.weekly.usedPct,
-  );
+    : incomplete
+      ? withRetainedValueReason(withBlockerReason(weeklyBase, blockerReason), blockerReason)
+      : withBlockerReason(weeklyBase, blockerReason);
+  const context: GaugeViewModel = incomplete
+    ? { centerLabel: '—', state: 'unavailable', reason: blockerReason }
+    : codexContextReason(
+        agent,
+        mutedContextOnCollision(
+          withBlockerReason(contextGauge(state.context), blockerReason),
+          isCollision,
+        ),
+        state.session.usedPct,
+        state.weekly.usedPct,
+      );
   const limitField = primaryLimitField(agent, state);
   const risk = deriveRisk(limitField);
   const freshness = cardFreshness(agent, session, weekly);
@@ -515,7 +524,7 @@ function viewModelFromState(
   // sessions' models (e.g. fable ↔ opus) alternate last-writer-wins in the card
   // header and the status-bar tooltip. Mute it like context/cost; the card
   // renders a stable "Multiple <agent> sessions" line in its place.
-  const model = isCollision
+  const model = muteDetails
     ? undefined
     : redactOptional(state.model.available ? (state.model.value as string | undefined) : undefined);
   const reasoning = redactOptional(
@@ -529,10 +538,12 @@ function viewModelFromState(
   // surface cost_session_specific_collision in its place (mirror of the muted
   // context gauge). Off-collision cost renders normally.
   const rawCostLabel = costLabelFor(state.cost);
-  const costLabel = isCollision ? undefined : rawCostLabel;
+  const costLabel = muteDetails ? undefined : rawCostLabel;
   const costReason: CockpitFieldReason | undefined = isCollision
     ? 'cost_session_specific_collision'
-    : undefined;
+    : incomplete
+      ? blockerReason
+      : undefined;
   // The card-level reason mirrors the session field's reason, but a specific
   // blocker (probe disabled / snapshot not configured) takes precedence over the
   // generic `no_source` when the session resolved unavailable. A

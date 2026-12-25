@@ -15,7 +15,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { ClaudeStatuslineSnapshotSchema } from '../../../src/bridge/ClaudeStatuslineSnapshotSchema';
 import { buildGaugeCardViewModels } from '../../../src/cockpit/GaugeCardViewModel';
-import { readSnapshotDirectoryCandidate } from '../../../src/core/cockpit/readSnapshotDirectory';
+import { readConfiguredSnapshot } from '../../../src/cockpit/readConfiguredSnapshot';
 import { readStatuslineSnapshotCandidate } from '../../../src/core/cockpit/readStatuslineSnapshot';
 import {
   classifyWriterFreshness,
@@ -504,7 +504,7 @@ suite('Claude statusLine canonical writer', () => {
     }
   });
 
-  test('directory mode writes hash-derived filenames consumed by the live reader', () => {
+  test('directory mode writes hash-derived filenames consumed by the live reader', async () => {
     const dir = tempDir();
     try {
       const outputDir = path.join(dir, 'snapshots');
@@ -521,17 +521,8 @@ suite('Claude statusLine canonical writer', () => {
 
       const output = path.join(outputDir, expectedName);
       assertPrivateInputAbsent(readFileSync(output, 'utf8'));
-      const directoryResult = readSnapshotDirectoryCandidate(outputDir, {
-        listDir: (dirPath) =>
-          readdirSync(dirPath).map((name) => ({
-            name,
-            mtimeMs: statSync(path.join(dirPath, name)).mtimeMs,
-          })),
-        readFile: (file) => readFileSync(file, 'utf8'),
-        join: path.join,
-        hasher,
-        now: () => new Date(),
-      });
+      const directoryResult = await readConfiguredSnapshot(outputDir, hasher, () => new Date());
+      assert.equal(directoryResult.mode, 'directory');
       assert.equal(directoryResult.status, 'snapshot_dir_loaded');
       assert.equal(directoryResult.activeWriters, 1);
       assert.equal(directoryResult.candidate?.session?.usedPct, 64);

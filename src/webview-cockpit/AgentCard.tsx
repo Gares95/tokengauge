@@ -19,6 +19,7 @@ import {
   monogramFor,
   type SettingTarget,
   type SetupSpec,
+  SNAPSHOT_WARNINGS,
   setupCalloutFor,
 } from './cardVisualState';
 import { levelFromLeftPct, levelFromRisk, Meter } from './Meter';
@@ -32,6 +33,7 @@ import { StateBadge } from './StateBadge';
 // retained-value reason keeps a "last-known" cue; every blocker names the honest
 // absence. The reason KEYS are untouched, so diagnostics still report the id.
 export const REASON_COPY: Record<CockpitFieldReason, string> = {
+  ...SNAPSHOT_WARNINGS,
   native_status_stale: 'Stale · showing last-known',
   codex_native_status_unavailable: 'Codex native status unavailable',
   codex_probe_disabled: 'Codex native probe is off by default',

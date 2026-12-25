@@ -820,7 +820,7 @@ message, and a new valid snapshot can restore fresh status when it supports the
 displayed values. A snapshot whose writer timestamp is missing, is not a valid
 date and time with a time zone, or is more than 5 seconds ahead of VS Code's
 clock is still read: it shows the last-known value with unknown freshness, and
-in single-file mode the Source Doctor reports which. If the writer's
+in both modes the Source Doctor reports which. If the writer's
 clock runs ahead of VS Code's, an unchanged sample that first showed unknown
 freshness can read fresh for up to about 5 minutes once VS Code's clock reaches
 its timestamp. That is a limitation of judging freshness by clock time, not a
@@ -828,8 +828,8 @@ sign of a new write; correcting the clock resolves it. A snapshot that is
 malformed as a whole, including one whose `timestamp` field is empty, longer
 than 64 characters or not text, is different: the strict snapshot schema rejects
 it, TokenGauge reads nothing from it and keeps only a value it already had as
-last known, and in single-file mode the Source Doctor reports the snapshot as
-rejected.
+last known. The Source Doctor reports a rejected single snapshot or warns
+when no active directory snapshot is usable.
 
 When TokenGauge keeps an earlier, higher Claude usage value, a newer snapshot
 reporting a lower value in the same usage window does not refresh that value's
@@ -954,11 +954,9 @@ requiring logs or credentials.
 A Claude card that reads `Last known` after Claude Code has been idle for about
 5 minutes is expected. If it still reads `Last known` right after a new message,
 there are two usual causes. The writer timestamp may be missing or invalid, or
-the writer's clock may be ahead of VS Code's; in single-file mode the Source
-Doctor reports which. In snapshot-directory mode it does not check each writer's
-timestamp yet, so a successful directory check does not mean every writer's
-timestamp is usable. If the Source Doctor finds no timestamp problem in
-single-file mode, TokenGauge is keeping an earlier, higher usage value whose
+the writer's clock may be ahead of VS Code's. In snapshot-directory mode the
+Source Doctor checks each contributing writer's timestamp. If it finds no
+timestamp problem, TokenGauge may be keeping an earlier, higher usage value whose
 supporting snapshot has aged, as described under Status bar, badges, and timing.
 A new valid snapshot can restore fresh status once it reports that value or
 higher, or once that usage window resets, provided no other value the card still

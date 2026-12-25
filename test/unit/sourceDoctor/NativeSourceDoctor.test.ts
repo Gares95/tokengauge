@@ -1,9 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { createCodexProbeAttemptRecorder } from '../../../src/adapters/codex/CodexProbeAttemptRecorder';
 import { buildNativeSourceDoctorReport } from '../../../src/core/sourceDoctor/NativeSourceDoctor';
-import { IdHasher } from '../../../src/security/IdHasher';
-
-const hasher = new IdHasher('test-salt-0123456789');
 
 // The attempt record before any probe ran, as the extension holds it at activation.
 const neverRun = () =>
@@ -21,13 +18,6 @@ suite('Native Source Doctor — report builder', () => {
         visible: true,
         configuredLocation: '',
         statsCacheLocation: undefined,
-        readFile: () => {
-          throw new Error('not used');
-        },
-        isDirectory: () => false,
-        listDir: () => [],
-        join: (...parts: string[]) => parts.join('/'),
-        hasher,
         now: () => new Date('2026-09-03T12:00:00.000Z'),
         platform: 'linux',
       },
@@ -69,13 +59,9 @@ suite('Native Source Doctor — host report builder', () => {
     now: () => new Date('2026-09-03T12:00:00.000Z'),
     homedir: () => '/home/private-user',
     join: (...parts: string[]) => parts.join('/'),
-    readFile: () => {
+    readSnapshot: async () => {
       throw new Error('claude hidden: must not read');
     },
-    isDirectory: () => false,
-    listDir: () => [],
-    fileMtimeMs: () => undefined,
-    isFile: () => false,
     readStatsCacheCandidates: () => [],
     platform: 'linux' as const,
   });

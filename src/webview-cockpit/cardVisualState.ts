@@ -6,7 +6,11 @@
 // so an unavailable source can never look like 0% usage.
 
 import type { GaugeCardViewModel } from '../cockpit/GaugeCardViewModel';
-import type { CockpitFieldReason } from '../core/cockpit/CockpitState';
+import {
+  type CockpitFieldReason,
+  isSnapshotIncomplete,
+  type SnapshotIncompleteReason,
+} from '../core/cockpit/CockpitState';
 
 export type CardVisualState =
   | 'live'
@@ -210,8 +214,26 @@ const DEFAULT_SETUP: SetupSpec = {
   action: 'configureCockpit',
 };
 
+export const SNAPSHOT_WARNINGS: Record<SnapshotIncompleteReason, string> = {
+  snapshot_dir_too_many_entries: 'Snapshot scan incomplete · too many directory entries',
+  snapshot_dir_too_many_files: 'Snapshot scan incomplete · too many matching files',
+  snapshot_dir_too_many_active: 'Snapshot scan incomplete · too many active writers',
+  snapshot_dir_scan_incomplete: 'Snapshot scan incomplete · metadata check could not finish',
+  snapshot_dir_unreadable: 'Snapshot directory unreadable',
+  snapshot_dir_unusable: 'Active snapshots could not be read safely',
+  snapshot_too_large: 'Snapshot exceeds 64 KiB · no new reading',
+};
+
 export function setupCalloutFor(card: GaugeCardViewModel): SetupSpec {
   const reason = card.reason;
+  if (isSnapshotIncomplete(reason)) {
+    return {
+      title: 'Snapshot incomplete',
+      msg: SNAPSHOT_WARNINGS[reason],
+      ctaLabel: 'Run Source Doctor',
+      action: 'openNativeSourceDoctor',
+    };
+  }
   if (reason === 'native_window_reset_pending') {
     return windowResetPendingSpec(card.agentLabel);
   }

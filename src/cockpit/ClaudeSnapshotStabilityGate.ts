@@ -102,7 +102,7 @@
 // The single-file bridge is specified as ONE active statusline writer per
 // configured snapshot; the per-session snapshot directory mode is the real fix.
 
-import type { CockpitFieldReason } from '../core/cockpit/CockpitState';
+import { type CockpitFieldReason, isSnapshotIncomplete } from '../core/cockpit/CockpitState';
 import type { SourceCandidate } from '../core/cockpit/SourcePriorityResolver';
 import { isWindowExpired } from './CockpitStabilizationPass';
 
@@ -578,6 +578,24 @@ export function createClaudeSnapshotStabilityGate(
       const withoutClaudeBlockers = stepped.filter(
         (c) => !(isClaudeAgent(c) && c.unavailableReason !== undefined),
       );
+
+      // A known bound violation must never look like a transient, fresh read.
+      const incomplete = stepped.find(
+        (c) => isClaudeAgent(c) && isSnapshotIncomplete(c.unavailableReason),
+      );
+      if (incomplete) {
+        return applyLabelLatch(
+          [
+            ...withoutClaudeBlockers,
+            {
+              ...heldCandidate,
+              lastKnown: true,
+              unavailableReason: incomplete.unavailableReason,
+            },
+          ],
+          false,
+        );
+      }
 
       // Oscillation fix: an absent read within ABSENT_GRACE_MS of the last
       // valid one is a transient read artifact (torn/empty/mid-rename file), not

@@ -13,43 +13,17 @@
 // refreshes its own file on every statusLine update, so "how many sessions are
 // active" becomes a bounded mtime check — no interleave inference needed.
 //
-// Privacy / scope guarantees:
-//  - ONLY the explicitly configured directory is listed — never a `.claude`
-//    root, never recursive, never another location.
-//  - Only files matching the strict hash-derived name pattern are read, capped
-//    at MAX_SNAPSHOT_FILES; filenames carry HASHES (the writer derives them),
-//    never raw paths or raw session ids, and no filename is ever surfaced in
-//    UI/diagnostics (statuses are closed strings; the count is not identity).
-//  - Every file body goes through the SAME strict `.strict()` snapshot schema,
-//    hashing, and Redactor backstop as single-file mode
-//    (snapshotToCockpitCandidate) — a leaky payload fails closed per file.
-//  - No log/transcript/prompt parsing; these are the same statusLine snapshots,
-//    just one per session.
-//
-// Pure: filesystem access is injected (listDir/readFile/join); the module does
-// no I/O of its own and is fully unit-testable.
+// The async scanner filters names and bounds reads before this pure merge.
+// A recent file still establishes presence when its body is unusable.
 
 import type { IdHasher } from '../../security/IdHasher';
 import { snapshotToCockpitCandidate } from './ClaudeStatuslineCockpitSource';
+import type { StatuslineSnapshotReadResult } from './readStatuslineSnapshot';
 import type { SourceCandidate } from './SourcePriorityResolver';
-import { ACTIVE_WRITER_TTL_MS, SNAPSHOT_FILE_PATTERN } from './scanSnapshotDirectory';
+import type { DirectoryFailure } from './scanSnapshotDirectory';
 import { classifyWriterFreshness, type WriterFreshness } from './writerTimestampFreshness';
 
-export { ACTIVE_WRITER_TTL_MS, SNAPSHOT_FILE_PATTERN };
-
-export const MAX_SNAPSHOT_FILES = 32;
-
-export interface SnapshotDirEntry {
-  readonly name: string;
-  readonly mtimeMs: number;
-}
-
 export type SnapshotDirectoryStatus =
-  // The directory could not be listed (deleted / permissions) — treated like a
-  // missing snapshot so the gate's after-valid retention applies.
-  | 'snapshot_dir_unreadable'
-  // No per-session file was rewritten within the active TTL (all sessions
-  // closed/idle-beyond-TTL, or none ever wrote) — no active writer.
   | 'snapshot_dir_no_active_writer'
   // Exactly one active writer with usable rate-limit windows — the Live path.
   | 'snapshot_dir_loaded'
@@ -69,17 +43,26 @@ export interface SnapshotDirectoryReadResult {
   readonly activeWriters: number;
 }
 
-export interface ReadSnapshotDirectoryDeps {
-  // Lists the configured directory's plain files (name + mtime). MUST throw (or
-  // be undefined-safe at the call site) when the directory is unreadable. The
-  // production lister already pattern-filters and caps, but this module
-  // re-applies both — defence in depth, and the pure tests exercise it.
-  readonly listDir: (path: string) => readonly SnapshotDirEntry[];
-  readonly readFile: (path: string) => string;
-  readonly join: (...parts: string[]) => string;
-  readonly hasher: IdHasher;
-  readonly now: () => Date;
-}
+export type DirectoryObservation = {
+  mode: 'directory';
+  historical?: number;
+  futureDated?: number;
+} & (
+  | SnapshotDirectoryReadResult
+  | {
+      status: DirectoryFailure | 'snapshot_too_large' | 'snapshot_dir_unusable';
+      presence?: number;
+      activeWriters?: number;
+      candidate?: never;
+    }
+);
+
+export type SnapshotObservation =
+  | DirectoryObservation
+  | ({ mode: 'file' } & (
+      | StatuslineSnapshotReadResult
+      | { status: 'snapshot_too_large'; candidate?: never }
+    ));
 
 function windowOf(
   c: SourceCandidate,
@@ -158,37 +141,6 @@ function mergeActiveWriters(candidates: readonly SourceCandidate[]): SourceCandi
     ...(weekly !== undefined ? { weekly } : {}),
     unavailableReason: 'snapshot_writer_collision',
   };
-}
-
-export function readSnapshotDirectoryCandidate(
-  dirPath: string,
-  deps: ReadSnapshotDirectoryDeps,
-): SnapshotDirectoryReadResult {
-  const nowMs = deps.now().getTime();
-
-  let entries: readonly SnapshotDirEntry[];
-  try {
-    entries = deps.listDir(dirPath);
-  } catch {
-    return { status: 'snapshot_dir_unreadable', activeWriters: 0, presence: 0 };
-  }
-
-  // Strict pattern + TTL + cap (newest first, so the cap can never evict a
-  // fresher writer in favor of a staler one).
-  const active = entries
-    .filter((e) => SNAPSHOT_FILE_PATTERN.test(e.name))
-    .filter((e) => nowMs - e.mtimeMs <= ACTIVE_WRITER_TTL_MS)
-    .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, MAX_SNAPSHOT_FILES);
-
-  const bodies = active.map((entry) => {
-    try {
-      return deps.readFile(deps.join(dirPath, entry.name));
-    } catch {
-      return undefined;
-    }
-  });
-  return evaluateActiveWriters(bodies, deps.hasher, nowMs);
 }
 
 export function evaluateActiveWriters(

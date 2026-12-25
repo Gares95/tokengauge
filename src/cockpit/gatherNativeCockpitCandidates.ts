@@ -22,22 +22,10 @@
 // NEVER recorded.
 
 import { readStatsCacheCandidates } from '../adapters/claudeCode/ClaudeStatsCacheSource';
-import type { CockpitFieldReason } from '../core/cockpit/CockpitState';
-import {
-  readSnapshotDirectoryCandidate,
-  type SnapshotDirEntry,
-} from '../core/cockpit/readSnapshotDirectory';
-import { readStatuslineSnapshotCandidate } from '../core/cockpit/readStatuslineSnapshot';
+import { type CockpitFieldReason, isSnapshotIncomplete } from '../core/cockpit/CockpitState';
 import type { SourceCandidate } from '../core/cockpit/SourcePriorityResolver';
 import type { IdHasher } from '../security/IdHasher';
-
-// Re-exported so the production wiring (extension.ts) can pattern-filter and
-// cap the directory listing before stat'ing, using the single source of truth.
-export {
-  ACTIVE_WRITER_TTL_MS,
-  MAX_SNAPSHOT_FILES,
-  SNAPSHOT_FILE_PATTERN,
-} from '../core/cockpit/readSnapshotDirectory';
+import type { readConfiguredSnapshot } from './readConfiguredSnapshot';
 
 const STATUSLINE_NOT_CONFIGURED: CockpitFieldReason = 'statusline_snapshot_not_configured';
 const CODEX_PROBE_DISABLED: CockpitFieldReason = 'codex_probe_disabled';
@@ -81,18 +69,7 @@ export interface GatherNativeCockpitCandidatesDeps {
   readonly statsCachePath: string;
   readonly hasher: IdHasher;
   readonly now: () => Date;
-  // Injected so the gatherer stays filesystem-free and unit-testable; production
-  // supplies a synchronous UTF-8 read that THROWS on a missing/unreadable file.
-  readonly readFile: (path: string) => string;
-  // Per-session directory mode (all three optional — absent means the
-  // gatherer treats the configured path as a single file, exactly as before):
-  // isDirectory answers "does the configured path point at a directory?"
-  // (false on missing path); listDir lists the configured directory's plain
-  // files (name + mtimeMs), throwing when unreadable; join builds the per-file
-  // path for readFile.
-  readonly isDirectory?: (path: string) => boolean;
-  readonly listDir?: (path: string) => readonly SnapshotDirEntry[];
-  readonly join?: (...parts: string[]) => string;
+  readonly readSnapshot: typeof readConfiguredSnapshot;
   readonly readStatsCache?: typeof readStatsCacheCandidates;
   readonly diagnostics?: CockpitGatherDiagnosticsLike;
   // Effective Codex probe permission after user opt-in and card-visibility
@@ -138,9 +115,9 @@ export function resolveStatuslineSnapshotPath(options: {
   return undefined;
 }
 
-export function gatherNativeCockpitCandidates(
+export async function gatherNativeCockpitCandidates(
   deps: GatherNativeCockpitCandidatesDeps,
-): SourceCandidate[] {
+): Promise<SourceCandidate[]> {
   const out: SourceCandidate[] = [];
   const claudeVisible = deps.claudeVisible ?? true;
   const codexVisible = deps.codexVisible ?? true;
@@ -175,47 +152,20 @@ export function gatherNativeCockpitCandidates(
     return out;
   }
 
-  // A configured path that is a DIRECTORY selects
-  // per-session snapshot mode — one file per session, active writers counted by
-  // mtime TTL, >=2 active writers merged into ONE conservative collision
-  // candidate (see readSnapshotDirectory.ts). A file path keeps the legacy
-  // single-snapshot behavior unchanged.
-  const isDir = deps.isDirectory?.(deps.statuslineSnapshotPath) === true;
-  if (isDir && deps.listDir !== undefined && deps.join !== undefined) {
-    const dirResult = readSnapshotDirectoryCandidate(deps.statuslineSnapshotPath, {
-      listDir: deps.listDir,
-      readFile: deps.readFile,
-      join: deps.join,
-      hasher: deps.hasher,
-      now: deps.now,
-    });
-    deps.diagnostics?.record({
-      ruleId: 'statusline-snapshot',
-      status: dirResult.status,
-      severity:
-        dirResult.status === 'snapshot_dir_loaded' ||
-        dirResult.status === 'snapshot_dir_multi_writer'
-          ? 'info'
-          : 'warning',
-    });
-    if (dirResult.candidate !== undefined) {
-      out.push(dirResult.candidate);
-    }
-    return out;
-  }
-
-  const result = readStatuslineSnapshotCandidate(deps.statuslineSnapshotPath, {
-    readFile: deps.readFile,
-    hasher: deps.hasher,
-    now: deps.now,
-  });
+  const result = await deps.readSnapshot(deps.statuslineSnapshotPath, deps.hasher, deps.now);
   deps.diagnostics?.record({
     ruleId: 'statusline-snapshot',
     status: result.status,
-    severity: result.status === 'statusline_snapshot_loaded' ? 'info' : 'warning',
+    severity:
+      result.status === 'statusline_snapshot_loaded' ||
+      result.status === 'snapshot_dir_loaded' ||
+      result.status === 'snapshot_dir_multi_writer'
+        ? 'info'
+        : 'warning',
   });
-  if (result.candidate !== undefined) {
-    out.push(result.candidate);
+  if (result.candidate) out.push(result.candidate);
+  else if (isSnapshotIncomplete(result.status)) {
+    out.push(blocker('anthropic', 'claude-code', result.status));
   }
   return out;
 }
