@@ -33,23 +33,11 @@ import type { IdHasher } from '../../security/IdHasher';
 import { snapshotToCockpitCandidate } from './ClaudeStatuslineCockpitSource';
 import type { SourceCandidate } from './SourcePriorityResolver';
 
-// How recently a per-session snapshot must have been rewritten (mtime) for its
-// session to count as an ACTIVE writer. Claude Code refreshes the statusLine
-// every few seconds while a session is open (the owner's config uses 5s), so
-// 90s is ~18 refresh intervals of margin — tolerant of throttling — while
-// keeping close-a-session recovery consistent with the single-file interleave
-// window ("clears within about a minute and a half"). Every tick re-evaluates
-// mtimes, so a manual Refresh prunes expired writers immediately.
-export const ACTIVE_WRITER_TTL_MS = 90_000;
+import { ACTIVE_WRITER_TTL_MS, SNAPSHOT_FILE_PATTERN } from './scanSnapshotDirectory';
 
-// Hard cap on per-session files considered per tick — bounds I/O and rules out
-// unbounded directory scans by construction.
+export { ACTIVE_WRITER_TTL_MS, SNAPSHOT_FILE_PATTERN };
+
 export const MAX_SNAPSHOT_FILES = 32;
-
-// The ONLY filenames directory mode will read: `<hex>-<hex>.json`, both parts
-// hash-derived by the writer (workspace hash + session id hash). Anything else
-// in the directory is ignored, unread.
-export const SNAPSHOT_FILE_PATTERN = /^[0-9a-f]{8,64}-[0-9a-f]{8,64}\.json$/;
 
 export interface SnapshotDirEntry {
   readonly name: string;
