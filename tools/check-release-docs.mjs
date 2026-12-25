@@ -197,7 +197,7 @@ requirePhrases(
     'per-session snapshot directory',
     'single snapshot file',
     'TokenGauge reads only that exact directory, non-recursively',
-    'up to 32 hash-named snapshot files',
+    'up to 32 active snapshots',
     'never deletes snapshot files',
     'claude-statusline-writer.mjs',
     "VS Code's built-in Node runtime",
@@ -596,7 +596,7 @@ for (const file of SETUP_GUIDES) {
     file,
     [
       'non-recursively',
-      'up to 32 hash-named',
+      'up to 32 active snapshots',
       'about 90 seconds',
       'never deletes snapshot files',
       'poll-only',
@@ -629,6 +629,36 @@ for (const file of SETUP_GUIDES) {
     ],
     'stale-guide-claim',
   );
+}
+for (const file of ['README.md', 'CHANGELOG.md', ...SETUP_GUIDES]) {
+  requirePhrases(
+    file,
+    [
+      '4,096 directory entries',
+      '1,026 matching names',
+      '32 active snapshots',
+      'newest first',
+      'ties by filename',
+      '5 seconds ahead',
+      '90 seconds',
+      '500 ms',
+      '64 KiB',
+      'never deletes snapshot files',
+      'move inactive',
+      'close unused sessions',
+      'check permissions',
+      'regenerate the snapshot',
+    ],
+    'missing-snapshot-scan-guidance',
+  );
+  const text = docs[file]?.replace(/\s+/g, ' ').toLowerCase();
+  if (
+    text?.includes('up to 32 hash-named snapshot files') ||
+    text?.includes("does not check each writer's timestamp yet") ||
+    text?.includes('in single-file mode the source doctor reports which')
+  ) {
+    fail('stale-snapshot-scan-guidance', file);
+  }
 }
 if (docs['docs/setup/windows.md'] !== undefined) {
   requirePhrases(

@@ -15,6 +15,9 @@ function assert(condition, message) {
 
 // A clean, passing set of release docs. Phrases mirror the real repo docs the
 // gate enforces; the version is read from the real package.json.
+const scanGuide =
+  '4,096 directory entries, 1,026 matching names, 32 active snapshots, newest first, ties by filename. 5 seconds ahead, 90 seconds, 500 ms, 64 KiB. Never deletes snapshot files. Move inactive files, close unused sessions, check permissions and regenerate the snapshot. ';
+
 function cleanDocs() {
   return {
     'package.json': JSON.stringify({ version: pkgVersion }),
@@ -62,6 +65,7 @@ function cleanDocs() {
       'It can be stale relative to the current account state. ' +
       'TokenGauge does not mine conversation logs even for fields that look provider-authored.\n',
     'README.md':
+      scanGuide +
       '# TokenGauge\n\nSee docs/troubleshooting.md, docs/remote-setups.md, docs/multiple-sessions.md and docs/claude-statusline-writer.md. ' +
       'GitHub Release first distribution. Native multi-agent gauge cockpit for Codex and Claude. ' +
       'no developer-controlled telemetry and no default outbound network. accuracy labeled.\n\n' +
@@ -71,7 +75,7 @@ function cleanDocs() {
       'tokenGauge.claude.statuslineSnapshotPath to a per-session snapshot directory or ' +
       'single snapshot file. Create the writer with a TOKENGAUGE_STATUSLINE here-doc. ' +
       'TokenGauge reads only that exact directory, non-recursively. It considers ' +
-      'up to 32 hash-named snapshot files and never deletes snapshot files. ' +
+      'up to 32 active snapshots and never deletes snapshot files. ' +
       'The strict schema rejects leaky or malformed snapshots. ' +
       // the PowerShell section saves the ONE writer body from the Bash block
       // above; a second body here now fails duplicate-powershell-writer-body.
@@ -134,7 +138,9 @@ function cleanDocs() {
       'No public Anthropic tokenizer. The stats-cache is a cost/model cache. Missing native data ' +
       'reads unavailable.\n' +
       'Claude freshness is measured from the writer timestamp, which records when the statusLine writer wrote the snapshot rather than when the provider limits last changed; because the writer runs only when Claude Code updates its status line, an idle Claude Code session reads stale after about 5 minutes.\n',
-    'CHANGELOG.md': `# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Added **TokenGauge: Run Source Doctor**, a readonly, local-only setup-health report without reading logs, writing settings, or running a Codex probe by itself.\n\n### Fixed\n\n- Cancelling a Codex probe asks the process TokenGauge started to end: on Linux and macOS its whole process group, on Windows only that process.\n\n## [0.0.4]\n\nMVP release.\n\n## ${pkgVersion}\n\nMVP release.\n`,
+    'CHANGELOG.md':
+      scanGuide +
+      `# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Added **TokenGauge: Run Source Doctor**, a readonly, local-only setup-health report without reading logs, writing settings, or running a Codex probe by itself.\n\n### Fixed\n\n- Cancelling a Codex probe asks the process TokenGauge started to end: on Linux and macOS its whole process group, on Windows only that process.\n\n## [0.0.4]\n\nMVP release.\n\n## ${pkgVersion}\n\nMVP release.\n`,
     'THIRD_PARTY_NOTICES.md': '# Third-Party Notices\n\nBundled runtime components.\n',
     LICENSE: 'Apache-2.0 stub\n',
   };
@@ -496,8 +502,9 @@ runFixture(
 // when present they must carry the truth markers and reject overclaims.
 function cleanGuide(extensionHostLine) {
   return (
+    scanGuide +
     'Directory mode: TokenGauge reads only that exact directory, non-recursively; ' +
-    'it considers up to 32 hash-named snapshot files, treats files rewritten within ' +
+    'it considers up to 32 active snapshots, treats files rewritten within ' +
     'about 90 seconds as active, and never deletes snapshot files. Directory mode is poll-only. ' +
     'Pass --file for a single snapshot or --dir for a per-session directory. ' +
     `${extensionHostLine} macOS is not covered by this guide.\n`
@@ -523,6 +530,39 @@ function runGuideFixture(name, mutateGuides, check) {
     check,
   );
 }
+
+for (const [file, marker] of [
+  ['README.md', '1,026 matching names'],
+  ['CHANGELOG.md', '64 KiB'],
+  ['docs/setup/windows.md', '500 ms'],
+  ['docs/setup/wsl.md', 'move inactive'],
+]) {
+  runGuideFixture(
+    'missing-scan-marker-' + path.basename(file),
+    (docs) => {
+      docs[file] = docs[file].replace(new RegExp(marker, 'ig'), '');
+    },
+    (result) => {
+      assert(
+        result.status !== 0 && result.output.includes('missing-snapshot-scan-guidance'),
+        'missing scan or recovery guidance must fail',
+      );
+    },
+  );
+}
+runGuideFixture(
+  'obsolete-scan-guidance',
+  (docs) => {
+    docs['README.md'] +=
+      "In snapshot-directory mode it does not check each writer's timestamp yet.";
+  },
+  (result) => {
+    assert(
+      result.status !== 0 && result.output.includes('stale-snapshot-scan-guidance'),
+      'stale timestamp claim must fail',
+    );
+  },
+);
 
 runGuideFixture('guides-clean', null, (result) => {
   assert(result.status === 0, `clean guides should pass, got:\n${result.output}`);
