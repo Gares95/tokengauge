@@ -1,3 +1,4 @@
+import type { BigIntStats } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -51,7 +52,7 @@ export async function readConfiguredSnapshot(
 ): Promise<SnapshotObservation> {
   const missing = { mode: 'file', status: 'statusline_snapshot_missing' } as const;
   let resolved: string;
-  let info;
+  let info: BigIntStats;
   try {
     // Resolve only the explicitly selected path. Child entries are always inspected with lstat.
     resolved = await realpath(path);
