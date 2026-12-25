@@ -32,8 +32,8 @@
 import type { IdHasher } from '../../security/IdHasher';
 import { snapshotToCockpitCandidate } from './ClaudeStatuslineCockpitSource';
 import type { SourceCandidate } from './SourcePriorityResolver';
-
 import { ACTIVE_WRITER_TTL_MS, SNAPSHOT_FILE_PATTERN } from './scanSnapshotDirectory';
+import { classifyWriterFreshness, type WriterFreshness } from './writerTimestampFreshness';
 
 export { ACTIVE_WRITER_TTL_MS, SNAPSHOT_FILE_PATTERN };
 
@@ -62,8 +62,10 @@ export type SnapshotDirectoryStatus =
 export interface SnapshotDirectoryReadResult {
   readonly status: SnapshotDirectoryStatus;
   readonly candidate?: SourceCandidate;
-  // How many active per-session snapshots parsed cleanly this tick. A bounded
-  // small integer — carries no identity.
+  // Zero when none parsed. Presence still counts unusable sessions.
+  readonly presence: number;
+  readonly freshness?: WriterFreshness;
+  readonly timestampCause?: 'missing or invalid' | 'ahead of local clock';
   readonly activeWriters: number;
 }
 
@@ -168,7 +170,7 @@ export function readSnapshotDirectoryCandidate(
   try {
     entries = deps.listDir(dirPath);
   } catch {
-    return { status: 'snapshot_dir_unreadable', activeWriters: 0 };
+    return { status: 'snapshot_dir_unreadable', activeWriters: 0, presence: 0 };
   }
 
   // Strict pattern + TTL + cap (newest first, so the cap can never evict a
@@ -179,25 +181,54 @@ export function readSnapshotDirectoryCandidate(
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
     .slice(0, MAX_SNAPSHOT_FILES);
 
-  const parsed: SourceCandidate[] = [];
-  for (const entry of active) {
-    // A torn/mid-rename or leaky file fails closed for THIS file only — it is
-    // not counted as a writer this tick (it will parse on the next rewrite).
+  const bodies = active.map((entry) => {
     try {
-      const raw = deps.readFile(deps.join(dirPath, entry.name));
-      parsed.push(
-        snapshotToCockpitCandidate(JSON.parse(raw), { hasher: deps.hasher, now: deps.now }),
-      );
+      return deps.readFile(deps.join(dirPath, entry.name));
     } catch {
-      // skip — per-file fail-closed
+      return undefined;
+    }
+  });
+  return evaluateActiveWriters(bodies, deps.hasher, nowMs);
+}
+
+export function evaluateActiveWriters(
+  bodies: readonly (string | undefined)[],
+  hasher: IdHasher,
+  nowMs: number,
+): SnapshotDirectoryReadResult {
+  const presence = bodies.length;
+  const parsed: SourceCandidate[] = [];
+  let freshness: WriterFreshness = 'fresh';
+  let timestampCause: SnapshotDirectoryReadResult['timestampCause'];
+  for (const raw of bodies) {
+    if (raw === undefined) continue;
+    try {
+      const writer = snapshotToCockpitCandidate(JSON.parse(raw), {
+        hasher,
+        now: () => new Date(nowMs),
+      });
+      const state = classifyWriterFreshness(writer.snapshotCapturedAtMs, nowMs);
+      if (state === 'unknown') {
+        freshness = state;
+        timestampCause =
+          writer.snapshotCapturedAtMs === undefined
+            ? 'missing or invalid'
+            : (timestampCause ?? 'ahead of local clock');
+      } else if (state === 'stale' && freshness === 'fresh') {
+        freshness = state;
+      }
+      parsed.push(writer);
+    } catch {
+      // A torn or rejected body cannot erase the evidence of a recent writer.
     }
   }
 
   if (parsed.length === 0) {
-    return { status: 'snapshot_dir_no_active_writer', activeWriters: 0 };
+    return { status: 'snapshot_dir_no_active_writer', activeWriters: 0, presence };
   }
+  const facts = { presence, activeWriters: presence, freshness, timestampCause };
 
-  if (parsed.length === 1) {
+  if (presence === 1) {
     const candidate = parsed[0] as SourceCandidate;
     const valueless = candidate.session === undefined && candidate.weekly === undefined;
     return {
@@ -205,13 +236,13 @@ export function readSnapshotDirectoryCandidate(
       candidate: valueless
         ? { ...candidate, unavailableReason: 'statusline_snapshot_missing_rate_limits' }
         : candidate,
-      activeWriters: 1,
+      ...facts,
     };
   }
 
   return {
     status: 'snapshot_dir_multi_writer',
     candidate: mergeActiveWriters(parsed),
-    activeWriters: parsed.length,
+    ...facts,
   };
 }
