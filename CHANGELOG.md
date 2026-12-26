@@ -6,6 +6,17 @@ to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 
 ## [Unreleased]
 
+## [0.0.6] - Prepared 2026-12-26
+
+Version 0.0.6 improves snapshot freshness and multi-session selection, preserves
+last-known Codex status after a failed check, and supports a 256px cockpit,
+optional card footers and separate snapshot paths per machine. Updating TokenGauge
+leaves an existing Claude writer in place. Follow the migration notes below for
+whole-number percentages.
+
+Version 0.0.3 was released on GitHub only. Marketplace users went from 0.0.2 to
+0.0.4. Check each release channel independently for the current version.
+
 ### Added
 
 - Added `tokenGauge.display.showProvenanceFooter` (default `true`). Set it to
@@ -254,7 +265,9 @@ Internal cleanup (native-only reset):
   CI guard. None of these were ever shipped as product features. See
   [ADR-004](docs/adr/ADR-004-native-only-privacy-model.md).
 
-[Unreleased]: https://github.com/Gares95/tokengauge/compare/v0.0.4...HEAD
+[Unreleased]: https://github.com/Gares95/tokengauge/compare/v0.0.6...HEAD
+[0.0.6]: https://github.com/Gares95/tokengauge/compare/v0.0.5...v0.0.6
+[0.0.5]: https://github.com/Gares95/tokengauge/compare/v0.0.4...v0.0.5
 [0.0.4]: https://github.com/Gares95/tokengauge/compare/v0.0.3...v0.0.4
 [0.0.3]: https://github.com/Gares95/tokengauge/compare/v0.0.2...v0.0.3
 [0.0.2]: https://github.com/Gares95/tokengauge/compare/v0.0.1...v0.0.2

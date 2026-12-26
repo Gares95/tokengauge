@@ -127,8 +127,9 @@ were examined and all three stand, but they are not equally strong.
 ## Consequences
 
 - **Setup is automated as far as the boundary allows.** `TokenGauge: Set Up
-  Claude statusLine` writes the canonical writer, validates it with
-  `node --check`, and sets the User-scope snapshot path, then displays the exact
+  Claude statusLine` writes the canonical writer, checks its syntax with
+  VS Code's built-in Node runtime and sets
+  `tokenGauge.claude.statuslineSnapshotPathPerMachine`. It displays the exact
   `statusLine` entry for the user to add. It neither writes nor reads
   `~/.claude/settings.json`; the user opens that file to paste, so an existing
   entry is visible to them without TokenGauge reading it.

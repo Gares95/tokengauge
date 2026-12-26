@@ -2,7 +2,7 @@
   "name": "tokengauge-vscode",
   "displayName": "TokenGauge",
   "description": "Native-only status cockpit for Claude Code and experimental Codex usage windows exposed by local tools",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "publisher": "gares-extensions",
   "engines": {
     "vscode": "^1.95.0"
@@ -237,7 +237,7 @@
     "@typescript-eslint/parser": "8.60.1",
     "@vscode/test-cli": "0.0.12",
     "@vscode/test-electron": "3.1.0",
-    "@vscode/vsce": "3.9.1",
+    "@vscode/vsce": "4.1.1",
     "archiver": "7.0.1",
     "esbuild": "0.28.1",
     "eslint": "9.39.4",

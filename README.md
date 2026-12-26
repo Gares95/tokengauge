@@ -246,8 +246,11 @@ To install a verified VSIX manually:
 3. In VS Code, run **Extensions: Install from VSIX...** and select the local file.
 
 TokenGauge's permanent Visual Studio Marketplace extension identity is
-`gares-extensions.tokengauge-vscode`. Open VSX remains optional and separately
-authorized; see [SECURITY.md](SECURITY.md) for the release and publishing posture.
+`gares-extensions.tokengauge-vscode`. Open VSX is a separate distribution channel.
+Availability there is unconfirmed. Compatible editors need the VS Code
+`^1.95.0` API and a Node extension host. Check the editor build and registry
+before installing. A compatible API version alone does not establish support.
+See [SECURITY.md](SECURITY.md) for the release process.
 
 **Documentation note.** The packaged VSIX ships this README, the CHANGELOG, the
 LICENSE, and THIRD_PARTY_NOTICES.md. Linked documents such as [PRIVACY.md](PRIVACY.md),
@@ -721,11 +724,13 @@ a configured Claude statusLine snapshot and/or the explicit Codex probe opt-in.
   visibility. Hidden providers are omitted from the cockpit and status bar.
   Hiding Claude stops Claude statusLine and stats-cache reads. Hiding Codex stops
   Codex probes even if the native probe opt-in remains enabled.
-- `tokenGauge.display.showTechnicalDetails` (default `false`): shows the
-  context-window meter and the provider-reported cost line on cockpit cards. Off
-  by default for a simpler card; warnings and the provenance footer are
-  unaffected. Raw source and accuracy internals are not card elements; they
-  appear in **TokenGauge: Cockpit Diagnostics**.
+- `tokenGauge.display.showTechnicalDetails` defaults to `false`. Enable it to
+  see context remaining and provider-reported cost when available. Depending on
+  the card state you may see an explanation for missing data or a setup prompt.
+  When writers collide, the warning title stays visible and the session-specific
+  explanations appear under **Details** with this setting enabled. The footer has
+  its own setting. For source and accuracy labels, use **TokenGauge: Cockpit
+  Diagnostics**.
 - `tokenGauge.display.showProvenanceFooter` (default `true`): shows the
   informational footer at the bottom of each provider card ("Reported by …" and
   what TokenGauge reads). Set it to `false` to hide only that footer, on Claude

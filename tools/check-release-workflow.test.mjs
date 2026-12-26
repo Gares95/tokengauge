@@ -3,10 +3,15 @@
 // Mirrors tools/audit-vsix.test.mjs and tools/check-release-docs.test.mjs:
 // writes temp release workflow fixtures, runs the gate via --file injection,
 // and asserts pass/fail plus rule-name-only reporting (never matched content).
+import { deepStrictEqual, rejects, throws } from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { JSON_SCHEMA, load } from 'js-yaml';
+import { verifyIdentity } from './release-artifact.mjs';
+
+import { packageInputs } from './release-package.mjs';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const gateScript = path.join(repoRoot, 'tools/check-release-workflow.mjs');
@@ -82,162 +87,278 @@ jobs:
       - run: npm run check
 `;
 
-const SHA = 'a'.repeat(40);
-const SHA2 = 'b'.repeat(40);
-
-// A workflow that satisfies every rule. Used as the baseline; individual
-// fixtures mutate it to trip a single rule at a time.
-const GOOD = `name: Release
-
-on:
-  push:
-    tags:
-      - 'v*'
-
-permissions:
-  contents: read
-
-jobs:
-  build-and-verify:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@${SHA}
-      - uses: actions/setup-node@${SHA2}
-        with:
-          node-version: '22'
-  create-github-release:
-    needs: build-and-verify
-    runs-on: ubuntu-latest
-    environment: tokengauge-release
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@${SHA}
-      - name: Create release
-        env:
-          GH_TOKEN: \${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" tokengauge-vscode-*.vsix
-      - name: Upload sha
-        env:
-          GITHUB_TOKEN: \${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" SHA256SUMS.txt
-  publish-marketplace:
-    needs: create-github-release
-    if: vars.TOKENGAUGE_ENABLE_MARKETPLACE_PUBLISH == 'true'
-    runs-on: ubuntu-latest
-    environment: tokengauge-release
-    steps:
-      - name: Publish
-        env:
-          VSCE_PAT: \${{ secrets.VSCE_PAT }}
-        run: npx @vscode/vsce publish
-  publish-open-vsx:
-    needs: create-github-release
-    if: vars.TOKENGAUGE_ENABLE_OPEN_VSX_PUBLISH == 'true'
-    runs-on: ubuntu-latest
-    environment: tokengauge-release
-    steps:
-      - name: Publish
-        env:
-          OVSX_PAT: \${{ secrets.OVSX_PAT }}
-        run: npx ovsx publish
-`;
-
-// Baseline passes.
-runFixture('good', GOOD, (result) => {
-  assert(result.status === 0, `good fixture should pass, got:\n${result.output}`);
-});
-
-// Test 1: must trigger only on v* tags, with no pull_request trigger.
-runFixture(
-  'pull-request-trigger',
-  GOOD.replace('on:\n  push:', 'on:\n  pull_request:\n  push:'),
-  (result) => {
-    assert(result.status === 1, 'pull_request trigger should fail');
-    assert(result.output.includes('[trigger-not-tag-only]'), 'expected trigger-not-tag-only rule');
-  },
+const GOOD = readFileSync(path.join(repoRoot, '.github/workflows/release.yml'), 'utf8').replaceAll(
+  '\r\n',
+  '\n',
 );
+runFixture('reviewed-workflow', GOOD, (result) => assert(result.status === 0, result.output));
 
-runFixture(
-  'missing-tag-trigger',
-  GOOD.replace("    tags:\n      - 'v*'", '    branches:\n      - main'),
-  (result) => {
-    assert(result.status === 1, 'missing v* tag trigger should fail');
-    assert(result.output.includes('[trigger-not-tag-only]'), 'expected trigger-not-tag-only rule');
-  },
-);
-
-// Test 2: workflow permissions contents: read; no id-token: write anywhere.
-runFixture(
-  'workflow-permissions-write',
-  GOOD.replace('permissions:\n  contents: read', 'permissions:\n  contents: write'),
-  (result) => {
-    assert(result.status === 1, 'workflow-level contents: write should fail');
+for (const [name, from, to, rule] of [
+  ['pull-request-trigger', 'on:', 'on:\n  pull_request:', 'trigger-not-tag-only'],
+  ['missing-tag-trigger', 'tags:', 'branches:', 'trigger-not-tag-only'],
+  [
+    'workflow-permissions-write',
+    'contents: read',
+    'contents: write',
+    'workflow-permissions-not-read',
+  ],
+  ['id-token-in-build', 'checks: read', 'id-token: write', 'id-token-write-forbidden'],
+  ['extra-write', 'id-token: write', 'id-token: write\n      actions: write', 'job-permissions'],
+  ['oidc-missing', 'id-token: write', 'id-token: read', 'job-permissions'],
+  [
+    'release-job-no-environment',
+    'environment: tokengauge-release',
+    'environment: other',
+    'release-job-missing-environment',
+  ],
+  [
+    'marketplace-not-var-gated',
+    "vars.TOKENGAUGE_ENABLE_MARKETPLACE_PUBLISH == 'true'",
+    'true',
+    'publish-job-not-opt-in-gated',
+  ],
+  ['marketplace-ungated', 'success() &&', 'always() ||', 'publish-job-not-opt-in-gated'],
+  [
+    'marketplace-unprotected',
+    'environment: tokengauge-release\n    permissions:\n      contents: read',
+    'environment: other\n    permissions:\n      contents: read',
+    'publish-job-not-opt-in-gated',
+  ],
+  [
+    'gh-release-missing-token',
+    /GH_TOKEN: [^\n]+\n {8}run: \|\n {10}cd release/,
+    'GH_TOKEN: missing\n        run: |\n          cd release',
+    'gh-release-missing-github-token',
+  ],
+  ['sha-pinning', /checkout@[a-f0-9]{40}/, 'checkout@main', 'action-not-sha-pinned'],
+  ['duplicate-key', 'on:', 'on: {}\non:', 'invalid-release-workflow'],
+  ['concurrent', 'cancel-in-progress: false', 'cancel-in-progress: true', 'release-concurrency'],
+  [
+    'skip-github',
+    'needs: [package, publisher, github-release]',
+    'needs: [package]',
+    'release-dependency-chain',
+  ],
+  [
+    'rebuild',
+    'node node_modules/@vscode/vsce/vsce publish',
+    'npm run package:vsix && node node_modules/@vscode/vsce/vsce publish',
+    'privileged-build',
+  ],
+  ['pat', '--oidc', '--pat secret', 'unsupported-publisher-or-credential'],
+  ['extra-channel', '--oidc', '--oidc && ovsx publish', 'unsupported-publisher-or-credential'],
+  ['no-package', '--packagePath', '--no-dependencies', 'unauthorized-publish'],
+  ['skip-existing', '--oidc', '--oidc --skip-duplicate', 'unsupported-publisher-or-credential'],
+  ['open-manual', 'push:', 'workflow_dispatch:\n  push:', 'trigger-not-tag-only'],
+  ['unchecked-tag', '--verify-tag', '--latest', 'unauthorized-release'],
+  ['weaker-ref', 'github.ref_protected', 'true'],
+  ['wrong-repository', 'Gares95/tokengauge', 'other/repo'],
+  ['moved-main', '.commit.sha == $sha', 'true'],
+  ['bypass-ci', 'Analyze (actions)', 'source'],
+  ['retry-duplicate', 'grep -Fx', 'echo'],
+  ['untrusted-artifact', 'steps.assets.outputs.artifact-id', 'inputs.id'],
+  ['no-digest', 'digest-mismatch: error', 'digest-mismatch: ignore'],
+  ['unapproved-bytes', 'TOKENGAUGE_APPROVED_VSIX_SHA256', 'OTHER'],
+  ['no-release-verification', '- *published', '- run: true'],
+  ['second-command', '--oidc', '--oidc && echo unexpected'],
+]) {
+  const changed = GOOD.replace(from, to);
+  assert(changed !== GOOD, name + ' mutation missed');
+  runFixture(name, changed, (result) => {
     assert(
-      result.output.includes('[workflow-permissions-not-read]'),
-      'expected workflow-permissions-not-read rule',
+      result.status === 1 &&
+        result.output.includes('[' + (rule ?? 'unreviewed-release-workflow') + ']'),
+      name + ' ' + result.output,
     );
-  },
-);
-
-runFixture('id-token-write', GOOD.replace('contents: write', 'id-token: write'), (result) => {
-  assert(result.status === 1, 'id-token: write should fail');
-  assert(result.output.includes('[id-token-write-forbidden]'), 'expected id-token rule');
-});
-
-// Test 3: every uses: must be a full-length 40-hex SHA.
-runFixture('mutable-action-ref', GOOD.replace(`@${SHA}`, '@v4'), (result) => {
-  assert(result.status === 1, 'mutable @v4 ref should fail');
-  assert(result.output.includes('[action-not-sha-pinned]'), 'expected action-not-sha-pinned rule');
-});
-
-// Test 4: release asset job must use environment tokengauge-release.
-runFixture(
-  'release-job-no-environment',
-  GOOD.replace('    environment: tokengauge-release\n    permissions:', '    permissions:'),
-  (result) => {
-    assert(result.status === 1, 'release job without environment should fail');
     assert(
-      result.output.includes('[release-job-missing-environment]'),
-      'expected release-job-missing-environment rule',
+      !result.output.includes('actions/checkout') &&
+        !result.output.includes('@main') &&
+        !result.output.includes('secret'),
+      'workflow content leaked',
     );
-  },
-);
+  });
+}
 
-// Test 5: optional publish jobs must be gated by explicit vars + use env.
-runFixture(
-  'marketplace-not-var-gated',
-  GOOD.replace("    if: vars.TOKENGAUGE_ENABLE_MARKETPLACE_PUBLISH == 'true'\n", ''),
-  (result) => {
-    assert(result.status === 1, 'marketplace publish without var gate should fail');
+runRootFixture(
+  'second-publisher',
+  {
+    '.github/workflows/release.yml': GOOD,
+    '.github/workflows/verify.yml': VERIFY_ONLY,
+    '.github/workflows/other.yaml': 'permissions: {"id-token": write}',
+  },
+  (result) =>
     assert(
-      result.output.includes('[publish-job-not-opt-in-gated]'),
-      'expected publish-job-not-opt-in-gated rule',
-    );
-  },
+      result.status === 1 &&
+        result.output.includes('publish-capable-workflow-without-release-gate'),
+      'other workflow could obtain a token',
+    ),
 );
 
-// Test 6: every gh release create/upload step must bind GH_TOKEN/GITHUB_TOKEN.
-runFixture(
-  'gh-release-missing-token',
-  // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions ${{ }} expression literal, not a JS template.
-  GOOD.replace('        env:\n          GH_TOKEN: ${{ github.token }}\n', ''),
-  (result) => {
-    assert(result.status === 1, 'gh release step without token binding should fail');
+const candidateFile = '.github/workflows/candidate.yml';
+const rehearsal = readFileSync(path.join(repoRoot, candidateFile), 'utf8').replaceAll('\r\n', '\n');
+const workflows = {
+  '.github/workflows/release.yml': GOOD,
+  '.github/workflows/verify.yml': VERIFY_ONLY,
+  'package.json': '{}',
+  'tools/release-package.mjs': readFileSync(
+    path.join(repoRoot, 'tools/release-package.mjs'),
+    'utf8',
+  ),
+  'tools/release-artifact.mjs': readFileSync(
+    path.join(repoRoot, 'tools/release-artifact.mjs'),
+    'utf8',
+  ),
+};
+for (const tool of ['tools/release-package.mjs', 'tools/release-artifact.mjs']) {
+  runRootFixture(
+    'packaging-script-changed',
+    { ...workflows, [candidateFile]: rehearsal, [tool]: '' },
+    (result) =>
+      assert(
+        result.status === 1 && result.output.includes('unreviewed-packaging-script'),
+        'packaging script replacement passed',
+      ),
+  );
+}
+runRootFixture('read-only-comparison', { ...workflows, [candidateFile]: rehearsal }, (result) =>
+  assert(result.status === 0, result.output),
+);
+for (const [name, before, after] of [
+  ['candidate-trigger', 'workflow_dispatch', 'pull_request'],
+  ['candidate-write', 'contents: read', 'contents: write'],
+  ['candidate-token', 'contents: read', 'id-token: write'],
+  ['candidate-ref', 'refs/heads/main', 'refs/heads/another'],
+  ['candidate-ref-protection', 'github.ref_protected', 'true'],
+  ['candidate-commit', 'test "$GITHUB_SHA"', 'echo "$GITHUB_SHA"'],
+  ['candidate-approval', 'CANDIDATE_SHA256', 'APPROVED_SHA'],
+  ['candidate-runner', 'ubuntu-24.04', 'ubuntu-latest'],
+  ['candidate-node', '24.22.1', '22'],
+  ['candidate-cache', 'package-manager-cache: false', 'package-manager-cache: true'],
+  ['candidate-credentials', 'persist-credentials: false', 'persist-credentials: true'],
+  ['candidate-recipe', 'node tools/release-package.mjs', 'npm run verify:vsix'],
+  ['candidate-upload', 'node tools/release-package.mjs', 'gh release upload'],
+]) {
+  const changed = rehearsal.replace(before, after);
+  assert(changed !== rehearsal, `${name} mutation missed`);
+  runRootFixture(name, { ...workflows, [candidateFile]: changed }, (result) =>
+    assert(result.status === 1 && result.output.includes('unreviewed-candidate-workflow'), name),
+  );
+}
+const commit = 'a'.repeat(40);
+const expected = 'b'.repeat(64);
+const common = {
+  GITHUB_REF_PROTECTED: 'true',
+  GITHUB_REPOSITORY: 'Gares95/tokengauge',
+  GITHUB_SHA: commit,
+};
+const pushed = {
+  ...common,
+  GITHUB_EVENT_NAME: 'push',
+  GITHUB_REF_NAME: 'v1.2.3',
+  GITHUB_REF: 'refs/tags/v1.2.3',
+  APPROVED_SHA: expected,
+};
+const manual = {
+  ...common,
+  GITHUB_EVENT_NAME: 'workflow_dispatch',
+  GITHUB_REF_NAME: 'main',
+  GITHUB_REF: 'refs/heads/main',
+  EXPECTED_COMMIT: commit,
+  CANDIDATE_SHA256: expected,
+};
+deepStrictEqual(packageInputs(pushed), { candidate: false, expected });
+deepStrictEqual(packageInputs(manual), { candidate: true, expected });
+for (const env of [manual, pushed]) {
+  for (const change of [
+    { GITHUB_REF_PROTECTED: 'false' },
+    { GITHUB_REPOSITORY: 'fork/test' },
+    { GITHUB_REF: 'refs/heads/other' },
+    { GITHUB_EVENT_NAME: 'pull_request' },
+    { GITHUB_SHA: 'truncated' },
+  ])
+    throws(() => packageInputs({ ...env, ...change }));
+}
+for (const value of [undefined, '', 'a'.repeat(63), 'z'.repeat(64)]) {
+  throws(() => packageInputs({ ...manual, CANDIDATE_SHA256: value, APPROVED_SHA: expected }));
+  throws(() => packageInputs({ ...pushed, APPROVED_SHA: value, CANDIDATE_SHA256: expected }));
+}
+throws(() => packageInputs({ ...manual, EXPECTED_COMMIT: 'd'.repeat(40) }));
+throws(() => packageInputs({ ...manual, GITHUB_EVENT_NAME: 'push' }));
+throws(() => packageInputs({ ...pushed, GITHUB_EVENT_NAME: 'workflow_dispatch' }));
+console.log('OK: pre-tag comparison and production approvals stay separate');
+
+const releaseStep = load(GOOD, { schema: JSON_SCHEMA }).jobs.marketplace.steps.at(-2);
+const checkState = releaseStep.run.split("<<'NODE'\n")[1].split('\nNODE')[0];
+const tag = 'v1.2.3';
+const digest = '3'.repeat(64);
+const vsix = 'tokengauge-vscode-1.2.3.vsix';
+const uploaded = { name: vsix, digest: 'sha256:' + digest, state: 'uploaded' };
+const stable = {
+  tag_name: tag,
+  draft: false,
+  prerelease: false,
+  assets: [uploaded, { name: vsix + '.sha256', state: 'uploaded' }],
+};
+const tmp = mkdtempSync(path.join(os.tmpdir(), 'release-state-'));
+try {
+  for (const change of [
+    {},
+    { draft: true },
+    { prerelease: true },
+    { tag_name: 'v1.2.4' },
+    { assets: [uploaded] },
+    { assets: [{ ...uploaded, digest: 'sha256:wrong' }, stable.assets[1]] },
+    { assets: [uploaded, { ...stable.assets[1], state: 'new' }] },
+  ]) {
+    writeFileSync(path.join(tmp, 'release.json'), JSON.stringify({ ...stable, ...change }));
+    const result = spawnSync(process.execPath, ['--input-type=commonjs'], {
+      input: checkState,
+      cwd: tmp,
+      env: { GITHUB_REF_NAME: tag, VSIX_SHA: digest },
+    });
     assert(
-      result.output.includes('[gh-release-missing-github-token]'),
-      'expected gh-release-missing-github-token rule',
+      result.status === (Object.keys(change).length ? 1 : 0),
+      'unexpected GitHub release decision',
     );
-  },
-);
+  }
+} finally {
+  rmSync(tmp, { recursive: true, force: true });
+}
+console.log('OK: stable and partial release simulations');
 
-// Reporting style: failures never echo matched workflow content (only rule
-// names and the relative file path).
-runFixture('reporting-style', GOOD.replace(`@${SHA}`, '@main'), (result) => {
-  assert(result.status === 1, 'reporting-style fixture should fail');
-  assert(!result.output.includes('actions/checkout'), 'gate output must not echo matched content');
-  assert(!result.output.includes('@main'), 'gate output must not echo the mutable ref');
-});
+const pkg = {
+  name: 'tokengauge-vscode',
+  publisher: 'gares-extensions',
+  version: '1.2.3',
+  engines: { vscode: '^1.95.0' },
+  icon: 'resources/tokengauge-icon.png',
+  devDependencies: { '@vscode/vsce': '4.1.1' },
+};
+const lock = { ...pkg, packages: { '': pkg, 'node_modules/@vscode/vsce': { version: '4.1.1' } } };
+const xml =
+  '<PackageManifest><Metadata><Identity Id="tokengauge-vscode" Publisher="gares-extensions" Version="1.2.3"/></Metadata></PackageManifest>';
+const writer = Buffer.from('canonical');
+function fixture(manifest = pkg, metadata = xml) {
+  return new Map([
+    ['extension/package.json', Buffer.from(JSON.stringify(manifest))],
+    ['extension.vsixmanifest', Buffer.from(metadata)],
+    ['extension/dist/claude-statusline-writer.mjs', writer],
+  ]);
+}
+await verifyIdentity(tag, pkg, lock, fixture(), writer);
+for (const bad of ['v01.2.3', '1.2.3', 'v1.2.3-rc', 'v1.2.3+build', 'v1.2.4'])
+  await rejects(verifyIdentity(bad, pkg, lock, fixture(), writer));
+for (const [key, value] of [
+  ['publisher', 'other'],
+  ['name', 'other'],
+  ['version', '1.2.4'],
+]) {
+  await rejects(verifyIdentity(tag, pkg, lock, fixture({ ...pkg, [key]: value }), writer));
+  await rejects(verifyIdentity(tag, pkg, lock, fixture(pkg, xml.replace(pkg[key], value)), writer));
+}
+await rejects(verifyIdentity(tag, pkg, { ...lock, version: '1.2.4' }, fixture(), writer));
+await rejects(verifyIdentity(tag, pkg, lock, fixture(), Buffer.from('other')));
+console.log('OK: stable tag, manifests, publisher, lock and canonical writer');
 
 // Test 7: a workflow named explicitly via --file must exist — deferred-release
 // mode never applies to an explicit target.

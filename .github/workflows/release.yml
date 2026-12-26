@@ -1,0 +1,247 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  source:
+    if: github.repository == 'Gares95/tokengauge' && github.ref_type == 'tag' && github.ref_protected && github.event.created && !github.event.deleted && !github.event.forced
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - &source
+        name: Require a stable lightweight tag at the protected main tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REPOSITORY" == Gares95/tokengauge ]]
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$GITHUB_REF" == "refs/tags/$GITHUB_REF_NAME" ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/branches/main" |
+            jq -e --arg sha "$GITHUB_SHA" '.protected == true and .commit.sha == $sha'
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" |
+            jq -e --arg sha "$GITHUB_SHA" '.object.type == "commit" and .object.sha == $sha'
+      - name: Require successful main verification and code scanning
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?filter=latest&per_page=100" |
+            jq -e --arg sha "$GITHUB_SHA" '
+              [.check_runs[] | select(.app.slug == "github-actions" and .head_sha == $sha)] as $runs |
+              ["Verify (ubuntu-latest)", "Verify (macos-latest)", "Verify (windows-latest)",
+                "Analyze (actions)", "Analyze (javascript-typescript)"] as $required |
+              ($required - [$runs[].name]) == [] and
+              all($runs[] | select(.name as $name | $required | index($name)); .conclusion == "success")'
+
+  verify:
+    needs: source
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm run check
+        if: runner.os != 'Linux'
+      - run: xvfb-run -a npm run check
+        if: runner.os == 'Linux'
+
+  publisher:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      publisher: ${{ steps.publisher.outputs.artifact-id }}
+      cli: ${{ steps.cli.outputs.cli }}
+    steps:
+      - *checkout
+      - *node
+      - name: Stage only the locked official CLI dependency tree
+        id: cli
+        run: |
+          node --input-type=commonjs <<'NODE'
+          const fs = require('node:fs');
+          const lock = require('./package-lock.json');
+          if (lock.packages['node_modules/@vscode/vsce'].version !== '4.1.1') process.exit(1);
+          for (const [path, dep] of Object.entries(lock.packages)) {
+            if (path && (!dep.resolved?.startsWith('https://registry.npmjs.org/') ||
+                !dep.integrity?.startsWith('sha512-'))) process.exit(1);
+          }
+          const root = {private: true, dependencies: {'@vscode/vsce': '4.1.1'}};
+          lock.packages[''] = root;
+          fs.mkdirSync('publisher');
+          fs.writeFileSync('publisher/package.json', JSON.stringify(root));
+          fs.writeFileSync('publisher/package-lock.json', JSON.stringify(lock));
+          NODE
+          (cd publisher && npm ci --ignore-scripts --no-audit --no-fund --no-bin-links)
+          test ! -e publisher/node_modules/domutils
+          test ! -e publisher/node_modules/vite
+          test ! -e publisher/node_modules/mocha
+          test "$(node publisher/node_modules/@vscode/vsce/vsce --version)" = 4.1.1
+          tar -czf publisher.tar.gz -C publisher node_modules
+          echo "cli=$(sha256sum publisher.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - id: publisher
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: publisher-${{ github.run_attempt }}
+          path: publisher.tar.gz
+          if-no-files-found: error
+
+  package:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      assets: ${{ steps.assets.outputs.artifact-id }}
+      vsix: ${{ steps.audit.outputs.vsix }}
+      notes: ${{ steps.audit.outputs.notes }}
+    steps:
+      - *checkout
+      - *node
+      - name: Build and audit the release candidate once
+        id: audit
+        env:
+          APPROVED_SHA: ${{ vars.TOKENGAUGE_APPROVED_VSIX_SHA256 }}
+        run: node tools/release-package.mjs
+      - id: assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-${{ github.run_attempt }}
+          path: release/
+          if-no-files-found: error
+
+  github-release:
+    needs: [package, publisher]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: tokengauge-release
+    permissions:
+      contents: write
+    env:
+      APPROVED_SHA: ${{ vars.TOKENGAUGE_APPROVED_VSIX_SHA256 }}
+      VSIX_SHA: ${{ needs.package.outputs.vsix }}
+      NOTES_SHA: ${{ needs.package.outputs.notes }}
+    steps:
+      - name: Require an immutable artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.package.outputs.assets }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.package.outputs.assets }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: release
+      - *source
+      - name: Check approved identity and require a new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          file="tokengauge-vscode-${GITHUB_REF_NAME#v}.vsix"
+          [[ "$APPROVED_SHA" =~ ^[0-9a-f]{64}$ && "$APPROVED_SHA" == "$VSIX_SHA" ]]
+          [[ "$NOTES_SHA" =~ ^[0-9a-f]{64}$ ]]
+          cd release
+          printf '%s  %s\n' "$NOTES_SHA" notes.md "$VSIX_SHA" "$file" | sha256sum --check
+          printf '%s  %s\n' "$VSIX_SHA" "$file" | cmp - "$file.sha256"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > "$RUNNER_TEMP/tags"
+          if grep -Fx "$GITHUB_REF_NAME" "$RUNNER_TEMP/tags"; then exit 1; fi
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf '%s\n' "$latest" "$GITHUB_REF_NAME" | sort -VCu
+      - name: Create the stable release without replacing assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release
+          file="tokengauge-vscode-${GITHUB_REF_NAME#v}.vsix"
+          gh release create "$GITHUB_REF_NAME" "$file" "$file.sha256" --verify-tag \
+            --repo "$GITHUB_REPOSITORY" --title "TokenGauge $GITHUB_REF_NAME" --notes-file notes.md
+      - &published
+        name: Reconcile stable release and both downloaded assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          file="tokengauge-vscode-${GITHUB_REF_NAME#v}.vsix"
+          [[ "$APPROVED_SHA" =~ ^[0-9a-f]{64}$ && "$APPROVED_SHA" == "$VSIX_SHA" ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" > release.json
+          node --input-type=commonjs <<'NODE'
+          const assert = require('node:assert/strict');
+          const r = require('./release.json');
+          const tag = process.env.GITHUB_REF_NAME;
+          const file = 'tokengauge-vscode-' + tag.slice(1) + '.vsix';
+          assert.equal(r.tag_name, tag);
+          assert.equal(r.draft, false);
+          assert.equal(r.prerelease, false);
+          assert.deepEqual(r.assets.map(a => a.name).sort(), [file, file + '.sha256']);
+          assert.ok(r.assets.every(a => a.state === 'uploaded'));
+          assert.equal(r.assets.find(a => a.name === file).digest, 'sha256:' + process.env.VSIX_SHA);
+          NODE
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$file" --pattern "$file.sha256" --dir published
+          cd published
+          printf '%s  %s\n' "$VSIX_SHA" "$file" | cmp - "$file.sha256"
+          printf '%s  %s\n' "$VSIX_SHA" "$file" | sha256sum --check
+
+  marketplace:
+    needs: [package, publisher, github-release]
+    if: success() && needs.github-release.result == 'success' && vars.TOKENGAUGE_ENABLE_MARKETPLACE_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: tokengauge-release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      APPROVED_SHA: ${{ vars.TOKENGAUGE_APPROVED_VSIX_SHA256 }}
+      VSIX_SHA: ${{ needs.package.outputs.vsix }}
+    steps:
+      - *node
+      - name: Require an immutable artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.publisher.outputs.publisher }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.publisher.outputs.publisher }}
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Verify the isolated publisher
+        env:
+          CLI_SHA: ${{ needs.publisher.outputs.cli }}
+        run: |
+          [[ "$CLI_SHA" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  publisher.tar.gz\n' "$CLI_SHA" | sha256sum --check
+          tar -xzf publisher.tar.gz
+      - *source
+      - *published
+      - name: Publish the verified GitHub asset with Trusted Publishing
+        run: |
+          node node_modules/@vscode/vsce/vsce publish --oidc --packagePath "published/tokengauge-vscode-${GITHUB_REF_NAME#v}.vsix"

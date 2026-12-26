@@ -1,0 +1,45 @@
+name: Verify release candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full commit SHA of the reviewed main build
+        required: true
+        type: string
+      sha256:
+        description: SHA-256 of the locally audited VSIX
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.repository == 'Gares95/tokengauge' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - name: Require the reviewed commit at the protected main tip
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_COMMIT: ${{ inputs.commit }}
+        run: |
+          test "$GITHUB_SHA" = "$EXPECTED_COMMIT"
+          gh api "repos/$GITHUB_REPOSITORY/branches/main" |
+            jq -e --arg sha "$GITHUB_SHA" '.protected == true and .commit.sha == $sha'
+      - name: Compare the rebuilt VSIX with the local candidate
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ inputs.commit }}
+          CANDIDATE_SHA256: ${{ inputs.sha256 }}
+        run: node tools/release-package.mjs

@@ -935,37 +935,54 @@ requirePhrases(
 // rationale is mechanically required to exist and cannot be silently dropped.
 requirePhrases('ACCURACY.md', ['no public', 'cache', 'unavailable'], 'missing-native-caveats');
 
-// missing-release-posture (SECURITY): credentials stay isolated, first
-// Marketplace publication uses one preverified VSIX, and Open VSX remains
-// separately authorized.
+requirePhrases(
+  'README.md',
+  [
+    'Open VSX is a separate distribution channel',
+    'Availability there is unconfirmed',
+    'a Node extension host',
+  ],
+  'missing-open-vsx-posture',
+);
 requirePhrases(
   'SECURITY.md',
-  ['marketplace', 'open vsx', 'credential', 'preverified vsix', 'github environment'],
+  [
+    'marketplace',
+    'credential',
+    'preverified vsix',
+    'github environment',
+    'Open VSX is independent of Marketplace publication',
+    'separate authorization and the same verified VSIX',
+    'Marketplace publishing is disabled by default',
+    'TOKENGAUGE_ENABLE_MARKETPLACE_PUBLISH',
+    'TOKENGAUGE_APPROVED_VSIX_SHA256',
+    'CodeQL scans GitHub Actions and JavaScript/TypeScript',
+  ],
   'missing-release-posture',
 );
 
-// dishonest-marketplace-oidc-claim: a doc may not claim OIDC-based Marketplace
-// publishing unless it explicitly disclaims it. We flag any doc that mentions
-// both OIDC and Marketplace unless the same doc explicitly says TokenGauge does
-// not use/claim OIDC for Marketplace publishing.
-const OIDC_DISCLAIMERS = [
-  'no oidc claim',
-  'does not use or claim oidc',
-  'does not claim oidc',
-  'no marketplace oidc claim',
-  'makes no marketplace',
-];
-for (const file of ['README.md', 'SECURITY.md']) {
-  const content = docs[file];
-  if (content === undefined) {
-    continue;
+const policy =
+  'Only the protected Marketplace job can request an OIDC token for Trusted Publishing.';
+requirePhrases('SECURITY.md', [policy], 'missing-oidc-policy');
+for (const file of ['README.md', 'SECURITY.md', 'CHANGELOG.md']) {
+  const text = (docs[file] ?? '').replace(/\s+/g, ' ');
+  const rest = file === 'SECURITY.md' ? text.replace(policy, '') : text;
+  if (/\boidc\b|trusted publishing/i.test(rest.replace(/\bNo OIDC claim\./gi, ''))) {
+    fail('dishonest-marketplace-oidc-claim', file);
   }
-  const lower = content.toLowerCase();
-  if (lower.includes('oidc') && lower.includes('marketplace')) {
-    const disclaimed = OIDC_DISCLAIMERS.some((d) => lower.includes(d));
-    if (!disclaimed) {
-      fail('dishonest-marketplace-oidc-claim', file);
-    }
+  if (
+    /open vsx (?:is )?(?:now )?(?:available|live|published)|(?:available|published|install|download)(?: now)? (?:on|to|from|via) open vsx/i.test(
+      text,
+    )
+  ) {
+    fail('unverified-open-vsx-claim', file);
+  }
+  if (
+    /release workflow itself is deferred|codeql (?:code scanning )?is deferred|Marketplace publishing is (?:now )?(?:enabled|active)|Marketplace (?:publication|publishing|upload) (?:has )?succeeded/i.test(
+      text,
+    )
+  ) {
+    fail('inaccurate-release-status', file);
   }
 }
 
