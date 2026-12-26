@@ -56,32 +56,26 @@ boundaries.
 A human reviewer decides whether an advisory below `high` still blocks a pull
 request under this policy.
 
-GitHub Dependency Review Action is deferred until GitHub Code Security /
-Advanced Security is enabled for this repository. Runtime dependency audit
-remains enforced by CI.
-
 ## Code Scanning Posture
 
-CodeQL code scanning and GitHub Dependency Review Action are deferred until Code
-Security / Advanced Security is available for this repository; they should be
-enabled at that point. Dependency graph and Dependabot are expected to be
+CodeQL scans GitHub Actions and JavaScript/TypeScript. CI enforces a runtime
+dependency audit. The separate GitHub Dependency Review Action remains
+deferred. Dependency graph and Dependabot are expected to be
 enabled in repository settings.
 
 ## Supply-Chain Posture
 
 Every production dependency is exact-pinned. The `package-lock.json` is
 committed, and CI installs with `npm ci`. Third-party GitHub Actions in the
-verification workflow are pinned to exact release versions, for example
-`actions/checkout@v4.2.2` and `actions/setup-node@v4.1.0`, not floating
-major-version tags. Commit-SHA pinning is reserved for the future release
-workflow.
+verification workflow are pinned to exact release versions. The release
+workflow pins actions to full commit SHAs.
 
 ## Packaging Posture
 
-The `package:vsix` npm script passes `--allow-missing-repository` defensively so
-local packaging works in contributor checkouts, forks, and detached worktrees.
-The `repository.url` in `package.json` remains the canonical source of truth;
-future release automation relies on it directly.
+The `package:vsix` script calls `createVSIX` with `allowMissingRepository`
+for local packaging in contributor checkouts, forks and detached worktrees.
+The canonical repository URL in `package.json` supplies the base for links
+in packaged documentation.
 
 ## Release Workflow Posture
 
@@ -89,33 +83,57 @@ TokenGauge's release posture is **GitHub Release first**. The default release
 output is a VSIX attached to a GitHub Release together with its SHA-256 checksum
 and install/verification instructions.
 
-**The release workflow itself is deferred until release time.** This repository
-currently ships a verify-only CI workflow and no publish-capable automation. A
-static gate (`check:release-workflow`) enforces exactly that: while no release
-workflow exists it verifies CI stays verify-only, and the moment a release
-workflow is added it enforces the locked posture below.
+The release workflow listens for new protected `v*` tags. It accepts a
+stable version only when the lightweight tag identifies the current protected
+`main` commit, the version and identity match, and all required checks pass.
+The workflow uses SHA-pinned actions. Verification runs on Linux, macOS and
+Windows. Read-only jobs prepare one release VSIX and an isolated publishing
+CLI from the lockfile. Neither publishing job checks out or builds the project.
 
-- **Tag-only trigger.** The release workflow runs only on `v*` tags. It never
-  runs on pull requests, and no publish-capable step runs on a pull request.
-- **GitHub Environment approval.** Build and audit jobs may run on a tag before
-  approval, but any GitHub Release asset creation or publish-capable job waits
-  for required-reviewer approval through a protected GitHub Environment.
-- **SHA-pinned release actions.** Third-party GitHub Actions used in the release
-  workflow are pinned to commit SHAs.
-- **Credential isolation.** Publishing credentials must never enter the
-  repository, issues, chats, planning records, CI logs, shell history, release
-  assets, or package contents. Do not ask contributors to provide secret values,
-  recovery information, session cookies, or token examples.
-- **Manual first Marketplace publication.** Initial Visual Studio Marketplace
-  publication uses owner-authenticated manual upload of one preverified VSIX.
-  Future automated Marketplace publishing, if separately approved, must follow
-  the official Marketplace authentication guidance current at that time.
-- **Open VSX is separate.** Open VSX credentials and publication remain
-  separately authorized. No Open VSX credential may be added merely because
-  Marketplace publication is approved.
-- **No unsupported publishing claim.** TokenGauge makes no Marketplace,
-  Open VSX, OIDC-based Marketplace, or automated publishing claim that the
-  workflow does not actually satisfy.
-- **Best-effort reproducibility.** The workflow performs a best-effort
-  reproducibility check; unexplained drift fails the workflow, while documented
-  exception categories, such as timestamps or tool metadata, may be allowed.
+### Release approval
+
+1. Build on a clean checkout of the intended release commit on Ubuntu 24.04
+   with Node 24.22.1 and npm 11.19.1. Use UTC, `umask 022` and set
+   `SOURCE_DATE_EPOCH` to the commit timestamp in seconds (`git show -s --format=%ct HEAD`).
+   Run `npm ci --ignore-scripts --no-audit --no-fund` and `npm run verify:vsix`.
+   Confirm byte equality on an independent build. Test the audited file on
+   native Windows and WSL, including clean installation and upgrade.
+2. After approval, record the tested file's SHA-256 in the repository variable
+   `TOKENGAUGE_APPROVED_VSIX_SHA256`. Review the tag, commit, tree and
+   provenance before approving each job in the protected GitHub Environment
+   `tokengauge-release`. Any byte difference stops publication, including
+   differences in archive metadata.
+3. Only the GitHub Release job can write release assets. It publishes the
+   preverified VSIX and its checksum, then downloads and checks both assets.
+   Both embedded manifests must identify `gares-extensions.tokengauge-vscode`
+   at the release version. The approved digest binds those checks to the file
+   downloaded by each publishing job.
+4. Marketplace publishing is disabled by default.
+   Only the protected Marketplace job can request an OIDC token for Trusted Publishing.
+   It requires a verified stable GitHub Release, separate approval and
+   `TOKENGAUGE_ENABLE_MARKETPLACE_PUBLISH` set to `true`. The pinned official
+   CLI publishes the downloaded VSIX. There is no stored credential fallback.
+   Confirm the Marketplace version independently. Configuration alone does
+   not establish that a production upload has succeeded.
+
+Keep publishing credentials out of the repository, issues, chats, logs,
+shell history, release assets and packages. Never request secret values,
+recovery information, session cookies or token examples.
+
+### Channel recovery
+
+Treat an authentication error, timeout, incomplete asset set or delayed listing
+as an unresolved outcome. Stop and reconcile the tag, commit, GitHub Release,
+both assets, SHA-256 and actual Marketplace version. Preserve any successful
+channel and report channel drift. Never overwrite assets, move the tag,
+delete the release, unpublish or republish an existing version.
+
+If GitHub succeeded and the Marketplace version is confirmed absent, a
+separately approved retry of the failed Marketplace job must use the original
+verified asset, fresh approval and fresh authentication. If the CLI artifact
+expired, the source moved or the outcome is uncertain, stop for a new recovery
+decision. A partial GitHub Release also requires manual review.
+
+Open VSX is independent of Marketplace publication. It requires separate
+authorization and the same verified VSIX. Namespace or indexing delays on
+Open VSX do not block a Marketplace release.

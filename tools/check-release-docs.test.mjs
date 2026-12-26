@@ -68,6 +68,7 @@ function cleanDocs() {
       scanGuide +
       '# TokenGauge\n\nSee docs/troubleshooting.md, docs/remote-setups.md, docs/multiple-sessions.md and docs/claude-statusline-writer.md. ' +
       'GitHub Release first distribution. Native multi-agent gauge cockpit for Codex and Claude. ' +
+      'Open VSX is a separate distribution channel. Availability there is unconfirmed. Requires a Node extension host. ' +
       'no developer-controlled telemetry and no default outbound network. accuracy labeled.\n\n' +
       'TokenGauge is a native multi-agent gauge cockpit. It is native-first and ' +
       'does not scan your conversation logs by default.\n\n' +
@@ -125,8 +126,11 @@ function cleanDocs() {
     'SUPPORT.md': 'Run Source Doctor first. Cockpit Diagnostics is for advanced support.\n',
     'SECURITY.md':
       'Release Workflow Posture. Tag-only trigger. GitHub Environment approval. ' +
-      'Publishing credentials remain isolated. Initial Marketplace publication uses ' +
-      'owner-authenticated manual upload of one preverified VSIX. Open VSX remains separately authorized. ' +
+      'Publishing credentials remain isolated. Use one preverified VSIX. ' +
+      'CodeQL scans GitHub Actions and JavaScript/TypeScript. ' +
+      'Open VSX is independent of Marketplace publication. It requires separate authorization and the same verified VSIX. ' +
+      'Marketplace publishing is disabled by default. TOKENGAUGE_ENABLE_MARKETPLACE_PUBLISH TOKENGAUGE_APPROVED_VSIX_SHA256. ' +
+      'Only the protected Marketplace job can request an OIDC token for Trusted Publishing. ' +
       'No OIDC claim.\n',
     'CONTRIBUTING.md': 'npm run lint, npm run typecheck, npm run test, npm run check.\n',
     'ACCURACY.md':
@@ -1175,8 +1179,76 @@ runFixture(
   },
 );
 
-// Test 4: an OIDC Marketplace publishing claim fails unless the doc explicitly
-// disclaims OIDC-based Marketplace publishing.
+for (const [label, file, from, to, rule] of [
+  [
+    'open-vsx-qualification',
+    'README.md',
+    'Availability there is unconfirmed',
+    'See the listing',
+    'missing-open-vsx-posture',
+  ],
+  [
+    'open-vsx-listing',
+    'README.md',
+    'Availability there is unconfirmed',
+    'Available on Open VSX',
+    'unverified-open-vsx-claim',
+  ],
+  [
+    'open-vsx-independence',
+    'SECURITY.md',
+    'Open VSX is independent',
+    'Open VSX is a prerequisite',
+    'missing-release-posture',
+  ],
+  [
+    'trusted-job',
+    'SECURITY.md',
+    'Only the protected Marketplace job',
+    'Every job',
+    'missing-oidc-policy',
+  ],
+  [
+    'opt-in',
+    'SECURITY.md',
+    'TOKENGAUGE_ENABLE_MARKETPLACE_PUBLISH',
+    'OTHER',
+    'missing-release-posture',
+  ],
+  [
+    'approved-hash',
+    'SECURITY.md',
+    'TOKENGAUGE_APPROVED_VSIX_SHA256',
+    'OTHER',
+    'missing-release-posture',
+  ],
+  ['activation', 'SECURITY.md', 'disabled by default', 'enabled', 'inaccurate-release-status'],
+  [
+    'disclaimer-bypass',
+    'SECURITY.md',
+    'No OIDC claim.',
+    'No OIDC claim. We use OIDC publishing automatically.',
+    'dishonest-marketplace-oidc-claim',
+  ],
+  [
+    'stale-codeql',
+    'SECURITY.md',
+    'CodeQL scans',
+    'CodeQL is deferred for',
+    'inaccurate-release-status',
+  ],
+]) {
+  runFixture(
+    label,
+    (docs) => {
+      assert(docs[file].includes(from), label + ' mutation missed');
+      docs[file] = docs[file].replace(from, to);
+    },
+    (result) =>
+      assert(result.status !== 0 && result.output.includes(rule), label + ' ' + result.output),
+  );
+}
+
 runFixture(
   'dishonest-oidc-claim',
   (docs) => {
@@ -1194,7 +1266,7 @@ runFixture(
   },
 );
 
-// Test 4b: a doc that mentions OIDC near Marketplace but explicitly disclaims it passes.
+// A disclaimer may accompany the exact policy but cannot mask other claims.
 runFixture('honest-oidc-disclaimer', null, (result) => {
   assert(result.status === 0, `honest OIDC disclaimer should pass, got:\n${result.output}`);
 });
