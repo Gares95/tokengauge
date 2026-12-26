@@ -3,13 +3,15 @@
 // Mirrors tools/audit-vsix.test.mjs and tools/check-release-docs.test.mjs:
 // writes temp release workflow fixtures, runs the gate via --file injection,
 // and asserts pass/fail plus rule-name-only reporting (never matched content).
-import { rejects } from 'node:assert/strict';
+import { deepStrictEqual, rejects, throws } from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { JSON_SCHEMA, load } from 'js-yaml';
 import { verifyIdentity } from './release-artifact.mjs';
+
+import { packageInputs } from './release-package.mjs';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const gateScript = path.join(repoRoot, 'tools/check-release-workflow.mjs');
@@ -191,6 +193,99 @@ runRootFixture(
       'other workflow could obtain a token',
     ),
 );
+
+const candidateFile = '.github/workflows/candidate.yml';
+const rehearsal = readFileSync(path.join(repoRoot, candidateFile), 'utf8').replaceAll('\r\n', '\n');
+const workflows = {
+  '.github/workflows/release.yml': GOOD,
+  '.github/workflows/verify.yml': VERIFY_ONLY,
+  'package.json': '{}',
+  'tools/release-package.mjs': readFileSync(
+    path.join(repoRoot, 'tools/release-package.mjs'),
+    'utf8',
+  ),
+  'tools/release-artifact.mjs': readFileSync(
+    path.join(repoRoot, 'tools/release-artifact.mjs'),
+    'utf8',
+  ),
+};
+for (const tool of ['tools/release-package.mjs', 'tools/release-artifact.mjs']) {
+  runRootFixture(
+    'packaging-script-changed',
+    { ...workflows, [candidateFile]: rehearsal, [tool]: '' },
+    (result) =>
+      assert(
+        result.status === 1 && result.output.includes('unreviewed-packaging-script'),
+        'packaging script replacement passed',
+      ),
+  );
+}
+runRootFixture('read-only-comparison', { ...workflows, [candidateFile]: rehearsal }, (result) =>
+  assert(result.status === 0, result.output),
+);
+for (const [name, before, after] of [
+  ['candidate-trigger', 'workflow_dispatch', 'pull_request'],
+  ['candidate-write', 'contents: read', 'contents: write'],
+  ['candidate-token', 'contents: read', 'id-token: write'],
+  ['candidate-ref', 'refs/heads/main', 'refs/heads/another'],
+  ['candidate-ref-protection', 'github.ref_protected', 'true'],
+  ['candidate-commit', 'test "$GITHUB_SHA"', 'echo "$GITHUB_SHA"'],
+  ['candidate-approval', 'CANDIDATE_SHA256', 'APPROVED_SHA'],
+  ['candidate-runner', 'ubuntu-24.04', 'ubuntu-latest'],
+  ['candidate-node', '24.22.1', '22'],
+  ['candidate-cache', 'package-manager-cache: false', 'package-manager-cache: true'],
+  ['candidate-credentials', 'persist-credentials: false', 'persist-credentials: true'],
+  ['candidate-recipe', 'node tools/release-package.mjs', 'npm run verify:vsix'],
+  ['candidate-upload', 'node tools/release-package.mjs', 'gh release upload'],
+]) {
+  const changed = rehearsal.replace(before, after);
+  assert(changed !== rehearsal, `${name} mutation missed`);
+  runRootFixture(name, { ...workflows, [candidateFile]: changed }, (result) =>
+    assert(result.status === 1 && result.output.includes('unreviewed-candidate-workflow'), name),
+  );
+}
+const commit = 'a'.repeat(40);
+const expected = 'b'.repeat(64);
+const common = {
+  GITHUB_REF_PROTECTED: 'true',
+  GITHUB_REPOSITORY: 'Gares95/tokengauge',
+  GITHUB_SHA: commit,
+};
+const pushed = {
+  ...common,
+  GITHUB_EVENT_NAME: 'push',
+  GITHUB_REF_NAME: 'v1.2.3',
+  GITHUB_REF: 'refs/tags/v1.2.3',
+  APPROVED_SHA: expected,
+};
+const manual = {
+  ...common,
+  GITHUB_EVENT_NAME: 'workflow_dispatch',
+  GITHUB_REF_NAME: 'main',
+  GITHUB_REF: 'refs/heads/main',
+  EXPECTED_COMMIT: commit,
+  CANDIDATE_SHA256: expected,
+};
+deepStrictEqual(packageInputs(pushed), { candidate: false, expected });
+deepStrictEqual(packageInputs(manual), { candidate: true, expected });
+for (const env of [manual, pushed]) {
+  for (const change of [
+    { GITHUB_REF_PROTECTED: 'false' },
+    { GITHUB_REPOSITORY: 'fork/test' },
+    { GITHUB_REF: 'refs/heads/other' },
+    { GITHUB_EVENT_NAME: 'pull_request' },
+    { GITHUB_SHA: 'truncated' },
+  ])
+    throws(() => packageInputs({ ...env, ...change }));
+}
+for (const value of [undefined, '', 'a'.repeat(63), 'z'.repeat(64)]) {
+  throws(() => packageInputs({ ...manual, CANDIDATE_SHA256: value, APPROVED_SHA: expected }));
+  throws(() => packageInputs({ ...pushed, APPROVED_SHA: value, CANDIDATE_SHA256: expected }));
+}
+throws(() => packageInputs({ ...manual, EXPECTED_COMMIT: 'd'.repeat(40) }));
+throws(() => packageInputs({ ...manual, GITHUB_EVENT_NAME: 'push' }));
+throws(() => packageInputs({ ...pushed, GITHUB_EVENT_NAME: 'workflow_dispatch' }));
+console.log('OK: pre-tag comparison and production approvals stay separate');
 
 const releaseStep = load(GOOD, { schema: JSON_SCHEMA }).jobs.marketplace.steps.at(-2);
 const checkState = releaseStep.run.split("<<'NODE'\n")[1].split('\nNODE')[0];

@@ -6,6 +6,7 @@ import { buffer } from 'node:stream/consumers';
 import { promisify } from 'node:util';
 import { parseStringPromise } from 'xml2js';
 import yauzl from 'yauzl';
+import { packageInputs } from './release-package.mjs';
 
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const name = 'tokengauge-vscode';
@@ -65,8 +66,10 @@ async function unpack(file) {
 }
 
 if (import.meta.main) {
-  const { GITHUB_REF_NAME: tag, GITHUB_SHA: commit, APPROVED_SHA: approved } = process.env;
+  const { candidate, expected } = packageInputs(process.env);
+  const commit = process.env.GITHUB_SHA;
   const pkg = JSON.parse(readFileSync('package.json'));
+  const tag = candidate ? `v${pkg.version}` : process.env.GITHUB_REF_NAME;
   const lock = JSON.parse(readFileSync('package-lock.json'));
   const file = `${name}-${pkg.version}.vsix`;
   const bytes = readFileSync(file);
@@ -80,8 +83,11 @@ if (import.meta.main) {
     readFileSync('src/bridge/claude-statusline-writer.example.mjs'),
   );
   assert.ok(entries.get('extension/resources/tokengauge-icon.png').equals(readFileSync(pkg.icon)));
-  assert.match(approved, /^[0-9a-f]{64}$/);
-  assert.equal(hash, approved, 'VSIX differs from the approved artifact');
+  assert.equal(
+    hash,
+    expected,
+    candidate ? 'VSIX differs from the local candidate' : 'VSIX differs from the approved artifact',
+  );
   const git = (ref) => execFileSync('git', ['rev-parse', ref], { encoding: 'utf8' }).trim();
   assert.equal(commit, git('HEAD'));
   const sidecar = `${hash}  ${file}\n`;
@@ -92,7 +98,7 @@ if (import.meta.main) {
     '',
     '### Provenance',
     '',
-    `- Tag ${tag}`,
+    candidate ? `- Candidate ${tag} (unpublished)` : `- Tag ${tag}`,
     `- Commit ${commit}`,
     `- Tree ${git('HEAD^{tree}')}`,
     `- Node ${process.version}, npm 11.19.1, vsce 4.1.1, UTC, SOURCE_DATE_EPOCH ${process.env.SOURCE_DATE_EPOCH}`,
@@ -107,10 +113,12 @@ if (import.meta.main) {
     '~~~',
     '',
   ].join('\n');
-  mkdirSync('release');
-  writeFileSync(`release/${file}`, bytes);
-  writeFileSync(`release/${file}.sha256`, sidecar);
-  writeFileSync('release/notes.md', notes);
+  if (!candidate) {
+    mkdirSync('release');
+    writeFileSync(`release/${file}`, bytes);
+    writeFileSync(`release/${file}.sha256`, sidecar);
+    writeFileSync('release/notes.md', notes);
+  }
   appendFileSync(process.env.GITHUB_STEP_SUMMARY, notes);
   appendFileSync(process.env.GITHUB_OUTPUT, `vsix=${hash}\nnotes=${sha(notes)}\n`);
 }

@@ -93,11 +93,16 @@ CLI from the lockfile. Neither publishing job checks out or builds the project.
 ### Release approval
 
 1. Build on a clean checkout of the intended release commit on Ubuntu 24.04
-   with Node 24.22.1 and npm 11.19.1. Use UTC, `umask 022` and set
-   `SOURCE_DATE_EPOCH` to the commit timestamp in seconds (`git show -s --format=%ct HEAD`).
+   x64 with Node 24.22.1 and npm 11.19.1. Set `umask 022` **before checkout**
+   and export `TZ=UTC` and `SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)`.
    Run `npm ci --ignore-scripts --no-audit --no-fund` and `npm run verify:vsix`.
-   Confirm byte equality on an independent build. Test the audited file on
-   native Windows and WSL, including clean installation and upgrade.
+   Before tagging, run **Verify release candidate** on protected `main` with
+   its full commit SHA and the local VSIX SHA-256. Require a successful comparison
+   and check the commit, tree and hashes in the job summary. The read-only job
+   uses the release packaging script to export tracked files with Git modes,
+   install locked dependencies and audit the build. It uploads no files and
+   grants no publishing approval. Test those same local bytes on native Windows
+   and WSL, including clean installation and upgrade.
 2. After approval, record the tested file's SHA-256 in the repository variable
    `TOKENGAUGE_APPROVED_VSIX_SHA256`. Review the tag, commit, tree and
    provenance before approving each job in the protected GitHub Environment
